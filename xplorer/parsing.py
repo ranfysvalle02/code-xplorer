@@ -3,13 +3,16 @@ line-window fallback so that *every* file in a repo gets indexed, not just
 Python/JS/TS.
 """
 import ast
+import copy
 import os
 import re
 
 # --- Scan filters ---
+# `.xplorer` holds generated context packs (context.md / PROMPT.txt); never
+# feed our own output back into a scan.
 IGNORE_DIRS = {'.git', '.github', '__pycache__', 'node_modules', 'venv', '.venv',
                '.vscode', 'build', 'dist', 'docs', '.idea', '.next', 'target',
-               '.mypy_cache', '.pytest_cache', 'vendor'}
+               '.mypy_cache', '.pytest_cache', 'vendor', '.xplorer'}
 IGNORE_EXTS = {'.pyc', '.log', '.env', '.ds_store', '.tmp', '.swo', '.swp', '.lock',
                '.map', '.min.js', '.min.css'}
 BINARY_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.ico', '.zip', '.gz', '.pdf',
@@ -308,6 +311,52 @@ def line_window_snippets(content, window=60, overlap=15):
     return snippets
 
 
+def iter_python_statements(tree):
+    """Yield every statement in a module, descending only through statement
+    bodies (defs, classes, if/for/while/try/with/match). Much cheaper than
+    ast.walk, which also visits every expression node."""
+    stack = list(reversed(getattr(tree, 'body', [])))
+    while stack:
+        node = stack.pop()
+        yield node
+        children = []
+        for attr in ('body', 'orelse', 'finalbody'):
+            children.extend(getattr(node, attr, None) or [])
+        for handler in getattr(node, 'handlers', None) or []:
+            children.extend(handler.body)
+        for case in getattr(node, 'cases', None) or []:
+            children.extend(case.body)
+        stack.extend(reversed(children))
+
+
+def _python_structure_from_tree(tree):
+    structure = []
+    for node in iter_python_statements(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            structure.append({'name': node.name, 'type': 'function',
+                              'start_line': node.lineno, 'end_line': node.end_lineno})
+        elif isinstance(node, ast.ClassDef):
+            structure.append({'name': node.name, 'type': 'class',
+                              'start_line': node.lineno, 'end_line': node.end_lineno})
+    return sorted(structure, key=lambda x: x['start_line'])
+
+
+def get_structure_fast(file_path, content, py_tree=None):
+    """Like get_structure_or_windows but without action tagging (the costly
+    regex pass), for callers that only need units. Accepts a pre-parsed AST for
+    Python so a file is parsed once."""
+    ext = os.path.splitext(file_path)[1].lower()
+    structure = []
+    if ext == '.py':
+        if py_tree is not None:
+            structure = _python_structure_from_tree(py_tree)
+        else:
+            structure = _parse_python_structure(content)
+    elif ext in ('.js', '.jsx', '.ts', '.tsx'):
+        structure = _parse_js_ts_structure(content)
+    return structure or line_window_snippets(content)
+
+
 def get_structure_or_windows(file_path, content):
     """Return (structure, file_tags). For supported languages, uses the real
     parsers. For everything else, falls back to overlapping line windows so the
@@ -325,3 +374,209 @@ def get_structure_or_windows(file_path, content):
     imports = get_imports_from_content(content, file_path)
     file_tags = analyze_content_for_tags(content, imports)
     return line_window_snippets(content), file_tags
+
+
+def iter_repo_files(root):
+    """Yield (relative_path, content) for every non-empty, non-binary text file
+    under `root`, honoring the same ignore rules as a scan."""
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
+        for name in files:
+            ext = os.path.splitext(name)[1].lower()
+            # Dotfiles like `.env` have no extension per splitext; match the name too.
+            if ext in IGNORE_EXTS or ext in BINARY_EXTS or name.lower() in IGNORE_EXTS:
+                continue
+            full = os.path.join(dirpath, name)
+            try:
+                with open(full, 'r', encoding='utf-8', errors='ignore') as f:
+                    content = f.read()
+            except Exception:
+                continue
+            if not content.strip():
+                continue
+            yield os.path.relpath(full, root), content
+
+
+# --- Skeletons: signatures + contracts without bodies ---------------------
+_SKELETON_DOC_CHARS = 160
+_SKELETON_ASSIGN_CHARS = 140
+_BRACE_LANG_EXTS = {'.go', '.rs', '.java', '.kt', '.kts', '.cs', '.swift', '.scala',
+                    '.c', '.h', '.cc', '.cpp', '.hpp', '.php', '.rb', '.dart'}
+_GENERIC_DECL_RE = re.compile(
+    r"^\s*(?:(?:pub(?:\([^)]*\))?|public|private|protected|internal|static|final|abstract|"
+    r"export|async|override|open|data|sealed|inline|extern|unsafe|virtual|const)\s+)*"
+    r"(?:func|fn|def|class|struct|interface|trait|impl|enum|type|module|object|protocol|"
+    r"extension|record|fun)\b")
+
+
+def _short_docstring(node):
+    doc = ast.get_docstring(node, clean=True)
+    if not doc:
+        return None
+    first = doc.strip().split("\n\n")[0].replace("\n", " ").strip()
+    if len(first) > _SKELETON_DOC_CHARS:
+        first = first[:_SKELETON_DOC_CHARS].rstrip() + "..."
+    return ast.Expr(value=ast.Constant(value=first))
+
+
+def _py_skeleton_stmt(node, in_class=False):
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return node
+    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+        if isinstance(node, ast.AnnAssign) and node.value is None:
+            return node
+        try:
+            if len(ast.unparse(node)) <= _SKELETON_ASSIGN_CHARS:
+                return node
+        except Exception:
+            return None
+        clone = copy.copy(node)
+        clone.value = ast.Constant(value=...)
+        return clone
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        clone = copy.copy(node)
+        doc = _short_docstring(node)
+        clone.body = ([doc] if doc else []) + [ast.Expr(value=ast.Constant(value=...))]
+        return clone
+    if isinstance(node, ast.ClassDef):
+        clone = copy.copy(node)
+        body = []
+        doc = _short_docstring(node)
+        if doc:
+            body.append(doc)
+        for child in node.body:
+            if isinstance(child, ast.Expr) and isinstance(getattr(child, 'value', None), ast.Constant) \
+                    and isinstance(child.value.value, str):
+                continue  # docstring handled above
+            s = _py_skeleton_stmt(child, in_class=True)
+            if s is not None:
+                body.append(s)
+        clone.body = body or [ast.Expr(value=ast.Constant(value=...))]
+        return clone
+    if isinstance(node, ast.Try) and not in_class:
+        # Keep guarded imports (try: import x / except ImportError: x = None).
+        try:
+            if all(isinstance(s, (ast.Import, ast.ImportFrom, ast.Assign, ast.Pass))
+                   for s in node.body) and len(ast.unparse(node)) <= 400:
+                return node
+        except Exception:
+            return None
+    return None
+
+
+def _python_skeleton(content):
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return None
+    body = []
+    doc = _short_docstring(tree)
+    if doc:
+        body.append(doc)
+    for node in tree.body:
+        if isinstance(node, ast.Expr) and isinstance(getattr(node, 'value', None), ast.Constant) \
+                and isinstance(node.value.value, str):
+            continue
+        s = _py_skeleton_stmt(node)
+        if s is not None:
+            body.append(s)
+    if not body:
+        return None
+    try:
+        return ast.unparse(ast.Module(body=body, type_ignores=[])).strip() + "\n"
+    except Exception:
+        return None
+
+
+def _signature_until_body(lines, start_idx, max_lines=6):
+    """Collect a declaration's signature lines, stopping at its body opener."""
+    sig = []
+    for i in range(start_idx, min(len(lines), start_idx + max_lines)):
+        line = lines[i]
+        if '{' in line:
+            sig.append(line[:line.index('{')].rstrip() + ' { ... }')
+            return sig
+        if '=>' in line:
+            sig.append(line[:line.index('=>') + 2].rstrip() + ' ...')
+            return sig
+        sig.append(line.rstrip())
+        if line.rstrip().endswith(';'):
+            return sig
+    return sig
+
+
+_JS_METHOD_RE = re.compile(
+    r"^\s+(?:public\s+|private\s+|protected\s+|static\s+|async\s+|readonly\s+|get\s+|set\s+)*"
+    r"(?!if\b|for\b|while\b|switch\b|catch\b|return\b|function\b)[\w$]+\s*(?:<[^>]*>)?\s*\([^;]*\)\s*(?::\s*[^{=;]+)?\{\s*$")
+
+
+def _js_ts_skeleton(content):
+    lines = content.splitlines()
+    out = []
+    i = 0
+    # Imports (including multi-line `import { a,\n b } from 'x'`).
+    while i < len(lines):
+        s = lines[i].strip()
+        if s.startswith('import ') or re.match(r"(?:const|let|var)\s+[\w${}\s,]+=\s*require\(", s) \
+                or s.startswith('export * ') or (s.startswith('export {') and 'from' in s):
+            block = [lines[i]]
+            while ('from' not in lines[i] and not lines[i].rstrip().endswith(';')
+                   and s.startswith('import ') and i + 1 < len(lines) and len(block) < 30):
+                i += 1
+                block.append(lines[i])
+            out.extend(block)
+        i += 1
+    if out:
+        out.append("")
+
+    for item in _parse_js_ts_structure(content):
+        start = item['start_line'] - 1
+        if item['type'] == 'interface':
+            block = extract_code_block(content, item['start_line'], None, '.ts').splitlines()
+            if len(block) > 40:
+                block = block[:40] + ['  // ...']
+            out.extend(block)
+        else:
+            sig = _signature_until_body(lines, start)
+            if item['type'] == 'class':
+                if sig and sig[-1].endswith(' { ... }'):
+                    sig[-1] = sig[-1][:-len(' { ... }')] + ' {'
+                out.extend(sig)
+                block = extract_code_block(content, item['start_line'], None, '.ts').splitlines()
+                for line in block[1:]:
+                    if _JS_METHOD_RE.match(line):
+                        out.append(line[:line.rindex('{')].rstrip() + ' { ... }')
+                out.append('}')
+            else:
+                out.extend(sig)
+        out.append("")
+    text = "\n".join(out).strip()
+    return text + "\n" if text else None
+
+
+def _generic_skeleton(content):
+    lines = content.splitlines()
+    out = []
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith(('import ', 'use ', 'package ', '#include', 'require ', 'using ')):
+            out.append(line.rstrip())
+        elif _GENERIC_DECL_RE.match(line):
+            out.extend(_signature_until_body(lines, i, max_lines=4))
+    text = "\n".join(out).strip()
+    return text + "\n" if text else None
+
+
+def extract_skeleton(file_path, content):
+    """Return a signatures-only view of a file (imports, constants, class/def
+    headers, types, short docstrings; bodies elided as `...`), or None when the
+    language isn't supported. Skeletons give an LLM exact API contracts at a
+    fraction of the tokens of the full file."""
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext == '.py':
+        return _python_skeleton(content)
+    if ext in {'.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'}:
+        return _js_ts_skeleton(content)
+    if ext in _BRACE_LANG_EXTS:
+        return _generic_skeleton(content)
+    return None

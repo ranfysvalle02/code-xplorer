@@ -52,6 +52,11 @@
       .mongodb-green-bg {
         background-color: #00684a;
       }
+      #gem-modal button:disabled,
+      #ctx-modal button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
       .mongodb-green-bg-hover:hover {
         background-color: #00ed64;
         color: #121921;
@@ -435,6 +440,24 @@
           <span id="settings-btn-label" class="hidden sm:inline">Models</span>
         </button>
         <button
+          id="smart-context-btn"
+          title="Context engineer: auto-select the perfect context for a task and export PROMPT.txt"
+          class="flex items-center space-x-2 px-3 py-2 text-sm font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          disabled
+        >
+          <i class="fa-solid fa-brain" style="color: #00ed64"></i>
+          <span class="hidden sm:inline">Smart Context</span>
+        </button>
+        <button
+          id="gemini-answer-btn"
+          title="Insert a Gemini answer: preview its edits as diffs, apply, undo"
+          class="flex items-center space-x-2 px-3 py-2 text-sm font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          disabled
+        >
+          <i class="fa-solid fa-right-to-bracket" style="color: #00ed64"></i>
+          <span class="hidden sm:inline">Gemini answer</span>
+        </button>
+        <button
           id="pipelines-btn"
           title="Auditable AI pipelines: plan, edit, run, audit"
           class="flex items-center space-x-2 px-3 py-2 text-sm font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -755,6 +778,13 @@
           <div class="flex justify-between items-center mb-2">
             <h2 class="text-lg font-semibold">Build Context</h2>
             <div class="flex items-center space-x-2">
+              <button
+                id="auto-context-btn"
+                class="text-xs text-green-400 hover:text-white transition-colors"
+                title="Let the context engineer pick files, snippets and skeletons for a task"
+              >
+                <i class="fa-solid fa-brain mr-1"></i>Auto-pick
+              </button>
               <button
                 id="select-all-btn"
                 class="text-xs text-gray-400 hover:text-white transition-colors"
@@ -1178,6 +1208,240 @@
       </div>
     </div>
 
+    <!-- Context engineer modal -->
+    <div
+      id="ctx-modal"
+      class="hidden fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4"
+    >
+      <div
+        class="mongodb-dark-bg border mongodb-border rounded-lg w-full max-w-7xl h-[92vh] flex flex-col"
+      >
+        <div class="flex justify-between items-center p-4 border-b mongodb-border">
+          <h2 class="text-lg font-semibold">
+            <i class="fa-solid fa-brain mr-2" style="color: #00ed64"></i>Context
+            Engineer
+          </h2>
+          <div class="flex items-center space-x-3">
+            <span class="text-xs text-gray-400 hidden md:inline"
+              >Picks whole files, focused snippets, or signature skeletons to fit
+              a token budget — every piece with a receipt.</span
+            >
+            <button id="ctx-close-btn" class="text-gray-400 hover:text-white text-2xl">
+              &times;
+            </button>
+          </div>
+        </div>
+        <div class="flex-1 flex flex-col md:flex-row overflow-y-auto md:overflow-hidden">
+          <!-- Left: task + knobs + trace -->
+          <div
+            class="w-full md:w-1/3 flex-shrink-0 border-b md:border-b-0 md:border-r mongodb-border p-4 md:overflow-y-auto space-y-4"
+          >
+            <div>
+              <label class="block text-sm font-semibold mb-1">Task</label>
+              <textarea
+                id="ctx-task"
+                rows="4"
+                placeholder='e.g. "Add rate limiting to the /chat/stream endpoint" or "Why do users get &#39;Invalid or expired session&#39;?"'
+                class="w-full p-2 rounded-md bg-gray-800 border mongodb-border text-sm focus:outline-none focus:ring-2 focus:ring-green-500"
+              ></textarea>
+              <p class="text-xs text-gray-500 mt-1">
+                Name files, symbols, routes or quote error messages — exact
+                mentions are the strongest signal.
+              </p>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-semibold mb-1 text-gray-300">Intent</label>
+                <select
+                  id="ctx-intent"
+                  class="w-full p-2 rounded-md bg-gray-800 border mongodb-border text-sm"
+                >
+                  <option value="auto">Auto-detect</option>
+                  <option value="implement">Implement</option>
+                  <option value="debug">Debug</option>
+                  <option value="refactor">Refactor</option>
+                  <option value="review">Review</option>
+                  <option value="explain">Explain</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold mb-1 text-gray-300">Token budget</label>
+                <select
+                  id="ctx-budget"
+                  class="w-full p-2 rounded-md bg-gray-800 border mongodb-border text-sm"
+                >
+                  <option value="4000">4k — surgical</option>
+                  <option value="8000">8k — tight</option>
+                  <option value="16000">16k</option>
+                  <option value="24000" selected>24k — standard</option>
+                  <option value="32000">32k</option>
+                  <option value="64000">64k — deep</option>
+                  <option value="128000">128k — everything relevant</option>
+                  <option value="256000">256k — Gemini long context</option>
+                  <option value="512000">512k — Gemini long context</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold mb-1 text-gray-300">Gemini answer format</label>
+              <select
+                id="ctx-output-mode"
+                class="w-full p-2 rounded-md bg-gray-800 border mongodb-border text-sm"
+              >
+                <option value="cursor_edits" selected>Surgical edits — SEARCH/REPLACE (applyable)</option>
+                <option value="full_files">Complete files (applyable)</option>
+                <option value="review">Adversarial review + optional fixes (applyable)</option>
+                <option value="architect">Architecture &amp; plan — no edits</option>
+              </select>
+            </div>
+            <div class="space-y-1 text-sm">
+              <label class="flex items-center space-x-2">
+                <input id="ctx-use-llm" type="checkbox" checked class="h-4 w-4 rounded text-green-500 bg-gray-700 border-gray-600" />
+                <span>AI planner + gap check <span class="text-gray-500 text-xs">(fast model)</span></span>
+              </label>
+              <label class="flex items-center space-x-2">
+                <input id="ctx-use-index" type="checkbox" checked class="h-4 w-4 rounded text-green-500 bg-gray-700 border-gray-600" />
+                <span>Semantic index <span class="text-gray-500 text-xs">(hybrid search)</span></span>
+              </label>
+              <label class="flex items-center space-x-2">
+                <input id="ctx-use-pins" type="checkbox" checked class="h-4 w-4 rounded text-green-500 bg-gray-700 border-gray-600" />
+                <span>Pin my current selections</span>
+              </label>
+            </div>
+            <button
+              id="ctx-run-btn"
+              class="w-full px-4 py-2 font-semibold rounded-md mongodb-green-bg mongodb-green-bg-hover active:scale-95 text-sm disabled:opacity-50"
+            >
+              <i class="fa-solid fa-wand-magic-sparkles mr-2"></i>Engineer context
+            </button>
+            <button
+              id="ctx-copy-gemini"
+              class="w-full px-4 py-2 font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 active:scale-95 text-sm disabled:opacity-50"
+              title="Compile @mentions + your selections + auto-retrieved context into one prompt and copy it"
+            >
+              <i class="fa-brands fa-google mr-2"></i>Copy for Gemini
+            </button>
+            <button
+              id="ctx-open-gemini-answer"
+              class="w-full px-4 py-2 font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 active:scale-95 text-sm"
+              title="Paste Gemini's answer back: preview diffs, apply, undo"
+            >
+              <i class="fa-solid fa-right-to-bracket mr-2"></i>Insert Gemini answer
+            </button>
+            <div>
+              <h3 class="text-sm font-semibold mb-2">Trace</h3>
+              <div id="ctx-trace" class="space-y-1 text-xs text-gray-300"></div>
+            </div>
+          </div>
+          <!-- Right: result -->
+          <div class="flex-1 flex flex-col min-h-[70vh] md:min-h-0 md:overflow-hidden">
+            <div
+              class="p-4 border-b mongodb-border flex flex-wrap items-center gap-2"
+            >
+              <div id="ctx-stats" class="flex-1 min-w-0 text-sm text-gray-300">
+                Describe a task and hit <strong>Engineer context</strong>.
+              </div>
+              <button id="ctx-copy-prompt" disabled class="px-3 py-1.5 text-xs font-semibold rounded-md mongodb-green-bg mongodb-green-bg-hover disabled:opacity-50" title="Copy the paste-ready prompt">
+                <i class="fa-solid fa-copy mr-1"></i>Copy PROMPT.txt
+              </button>
+              <button id="ctx-copy-md" disabled class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 disabled:opacity-50">
+                <i class="fa-solid fa-copy mr-1"></i>Copy context.md
+              </button>
+              <button id="ctx-download" disabled class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 disabled:opacity-50" title="Download PROMPT.txt and context.md">
+                <i class="fa-solid fa-download mr-1"></i>Download
+              </button>
+              <button id="ctx-apply" disabled class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 disabled:opacity-50" title="Replace the Build Context selection with this pack, to chat with it">
+                <i class="fa-solid fa-list-check mr-1"></i>Apply to builder
+              </button>
+            </div>
+            <div class="flex-1 overflow-y-auto p-4 space-y-4">
+              <div id="ctx-selections" class="space-y-1"></div>
+              <div>
+                <div class="flex items-center space-x-2 mb-2">
+                  <button data-ctx-tab="prompt" class="ctx-tab px-3 py-1 text-xs rounded-md bg-gray-700 text-white">PROMPT.txt</button>
+                  <button data-ctx-tab="md" class="ctx-tab px-3 py-1 text-xs rounded-md mongodb-dark-bg border mongodb-border text-gray-300">context.md</button>
+                </div>
+                <pre id="ctx-preview" class="modal-code-preview text-gray-300 text-xs whitespace-pre-wrap max-h-[55vh] overflow-y-auto"></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Gemini answer modal -->
+    <div
+      id="gem-modal"
+      class="hidden fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4"
+    >
+      <div
+        class="mongodb-dark-bg border mongodb-border rounded-lg w-full max-w-7xl h-[92vh] flex flex-col"
+      >
+        <div class="flex justify-between items-center p-4 border-b mongodb-border">
+          <h2 class="text-lg font-semibold">
+            <i class="fa-solid fa-right-to-bracket mr-2" style="color: #00ed64"></i>Insert
+            Gemini answer
+          </h2>
+          <div class="flex items-center space-x-3">
+            <span class="text-xs text-gray-400 hidden md:inline"
+              >Every change is previewed as a diff, applied per file only if all its
+              edits match, and can be undone.</span
+            >
+            <button id="gem-close-btn" class="text-gray-400 hover:text-white text-2xl">
+              &times;
+            </button>
+          </div>
+        </div>
+        <div class="flex-1 flex flex-col md:flex-row overflow-y-auto md:overflow-hidden">
+          <div
+            class="w-full md:w-2/5 flex-shrink-0 border-b md:border-b-0 md:border-r mongodb-border p-4 flex flex-col space-y-3 md:overflow-y-auto"
+          >
+            <label for="gem-answer" class="block text-sm font-semibold">Gemini's answer</label>
+            <textarea
+              id="gem-answer"
+              spellcheck="false"
+              placeholder="Paste Gemini's full answer here (SEARCH/REPLACE blocks, FULL FILE blocks or unified diffs)."
+              class="flex-1 min-h-[40vh] w-full p-2 rounded-md bg-gray-800 border mongodb-border text-xs font-mono focus:outline-none focus:ring-2 focus:ring-green-500"
+            ></textarea>
+            <p class="text-xs text-gray-500">
+              Tip: use Gemini's copy button under the answer — it keeps code fences intact.
+              Copy artifacts (HTML entities, <code>[url](url)</code> links, glued headers)
+              are repaired automatically.
+            </p>
+            <div class="grid grid-cols-2 gap-2">
+              <button id="gem-preview-btn" class="px-4 py-2 font-semibold rounded-md mongodb-green-bg mongodb-green-bg-hover active:scale-95 text-sm disabled:opacity-50">
+                <i class="fa-solid fa-magnifying-glass mr-2"></i>Preview edits
+              </button>
+              <button id="gem-chat-btn" class="px-4 py-2 font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 active:scale-95 text-sm" title="Keep the answer in this conversation so follow-up questions can use it">
+                <i class="fa-solid fa-comment-dots mr-2"></i>Add to chat
+              </button>
+            </div>
+            <div id="gem-followups" class="space-y-2"></div>
+          </div>
+          <div class="flex-1 flex flex-col min-h-[50vh] md:min-h-0 md:overflow-hidden">
+            <div class="p-4 border-b mongodb-border flex flex-wrap items-center gap-2">
+              <div id="gem-stats" class="flex-1 min-w-0 text-sm text-gray-300">
+                Paste an answer and hit <strong>Preview edits</strong>.
+              </div>
+              <button id="gem-apply-btn" disabled class="px-3 py-1.5 text-xs font-semibold rounded-md mongodb-green-bg mongodb-green-bg-hover disabled:opacity-50">
+                <i class="fa-solid fa-check mr-1"></i>Apply selected
+              </button>
+              <button id="gem-undo-btn" disabled class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 disabled:opacity-50">
+                <i class="fa-solid fa-rotate-left mr-1"></i>Undo last apply
+              </button>
+              <button id="gem-patch-btn" disabled class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 disabled:opacity-50" title="git apply-compatible patch of every edit that matched">
+                <i class="fa-solid fa-download mr-1"></i>Download .patch
+              </button>
+              <button id="gem-repair-btn" disabled class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 disabled:opacity-50" title="Copy a prompt that asks Gemini to redo only the failed edits, against the real file text">
+                <i class="fa-solid fa-wrench mr-1"></i>Copy repair prompt
+              </button>
+            </div>
+            <div id="gem-results" class="flex-1 overflow-y-auto p-4 space-y-3"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Pipelines modal -->
     <div
       id="pipelines-modal"
@@ -1536,6 +1800,8 @@
           ui.manageContextBtn.disabled = true;
           ui.convoDropdownBtn.disabled = true;
           document.getElementById("pipelines-btn").disabled = true;
+          document.getElementById("smart-context-btn").disabled = true;
+          document.getElementById("gemini-answer-btn").disabled = true;
           ui.messageInput.placeholder = "Select code snippets to begin...";
           ui.statusDot.classList.remove("bg-green-500", "bg-red-500");
           ui.statusDot.classList.add("bg-yellow-500", "animate-pulse");
@@ -2040,8 +2306,22 @@
           contentDiv.className = "pl-8 pr-2 pb-2";
           details.appendChild(contentDiv);
 
-          details.addEventListener("toggle", async () => {
-            if (details.open && details.dataset.loaded === "false") {
+          // Structure (functions/classes) loads lazily on first expand; it is also
+          // exposed as details.loadStructure() so selections can be applied
+          // programmatically (e.g. by the context engineer).
+          let structurePromise = null;
+          const loadStructure = () => {
+            if (details.dataset.loaded === "true") return Promise.resolve();
+            if (!structurePromise) structurePromise = fetchStructureItems();
+            return structurePromise;
+          };
+          details.loadStructure = loadStructure;
+          details.addEventListener("toggle", () => {
+            if (details.open && details.dataset.loaded === "false") loadStructure();
+          });
+
+          async function fetchStructureItems() {
+            {
               contentDiv.innerHTML = `<div class="text-xs text-gray-500">Loading structure...</div>`;
               try {
                 const response = await fetch("/structure", {
@@ -2114,10 +2394,11 @@
                   contentDiv.innerHTML = `<div class="text-xs text-gray-500 italic">No functions or classes found.</div>`;
                 }
               } catch (error) {
+                structurePromise = null; // allow a retry on next expand
                 contentDiv.innerHTML = `<div class="text-xs text-red-400">Error: ${error.message}</div>`;
               }
             }
-          });
+          }
           return details;
         }
 
@@ -2828,6 +3109,8 @@
             // ▲▲▲ CHANGE END ▲▲▲
             
                 filesProcessed = true;
+                document.getElementById("smart-context-btn").disabled = false;
+                document.getElementById("gemini-answer-btn").disabled = false;
                 setScanningState(false);
                 ui.statusDot.classList.remove("bg-yellow-500", "animate-pulse");
                 ui.statusDot.classList.add("bg-green-500");
@@ -4382,6 +4665,854 @@
           if (e.target === pipeUI.modal && !pipeRunning) closePipelines();
         });
         pipeUI.refreshRuns.addEventListener("click", loadPipeRuns);
+
+        // --- Context Engineer --------------------------------------------
+        const ctxUI = {
+          btn: document.getElementById("smart-context-btn"),
+          autoBtn: document.getElementById("auto-context-btn"),
+          modal: document.getElementById("ctx-modal"),
+          closeBtn: document.getElementById("ctx-close-btn"),
+          task: document.getElementById("ctx-task"),
+          intent: document.getElementById("ctx-intent"),
+          budget: document.getElementById("ctx-budget"),
+          useLlm: document.getElementById("ctx-use-llm"),
+          useIndex: document.getElementById("ctx-use-index"),
+          usePins: document.getElementById("ctx-use-pins"),
+          runBtn: document.getElementById("ctx-run-btn"),
+          copyGemini: document.getElementById("ctx-copy-gemini"),
+          openGeminiAnswer: document.getElementById("ctx-open-gemini-answer"),
+          outputMode: document.getElementById("ctx-output-mode"),
+          trace: document.getElementById("ctx-trace"),
+          stats: document.getElementById("ctx-stats"),
+          selections: document.getElementById("ctx-selections"),
+          preview: document.getElementById("ctx-preview"),
+          copyPrompt: document.getElementById("ctx-copy-prompt"),
+          copyMd: document.getElementById("ctx-copy-md"),
+          download: document.getElementById("ctx-download"),
+          apply: document.getElementById("ctx-apply"),
+        };
+        const CTX_TIER_STYLE = {
+          full: { label: "FULL", cls: "bg-green-700 text-green-100" },
+          snippets: { label: "SNIPPETS", cls: "bg-blue-700 text-blue-100" },
+          skeleton: { label: "SKELETON", cls: "bg-purple-700 text-purple-100" },
+          summary: { label: "SUMMARY", cls: "bg-gray-700 text-gray-200" },
+          dropped: { label: "DROPPED", cls: "bg-gray-800 text-gray-500" },
+        };
+        const CTX_STAGE_LABELS = {
+          analyze: "Indexed repo",
+          plan: "Planned",
+          retrieve: "Retrieved",
+          expand: "Expanded graph",
+          pack: "Packed budget",
+          gap_check: "Gap check",
+          compile: "Compiled",
+        };
+        let ctxResult = null;
+        let ctxTab = "prompt";
+        let ctxRunning = false;
+
+        function openCtx() {
+          if (!ctxUI.task.value.trim() && ui.messageInput.value.trim()) {
+            ctxUI.task.value = ui.messageInput.value.trim();
+          }
+          ctxUI.modal.classList.remove("hidden");
+          ctxUI.task.focus();
+        }
+        function closeCtx() {
+          ctxUI.modal.classList.add("hidden");
+        }
+
+        function ctxTraceDetail(stage, d) {
+          switch (stage) {
+            case "analyze":
+              return `${d.files} files · ${d.units} units · ${d.symbols} symbols · ${d.import_edges} import edges`;
+            case "plan":
+              return `intent <b>${escapeHtml(d.intent)}</b> (${escapeHtml(d.planner)}) · ${escapeHtml(
+                (d.keywords || []).slice(0, 8).join(", ")
+              )}`;
+            case "retrieve":
+              return (
+                (d.top || [])
+                  .slice(0, 5)
+                  .map((t) => `${escapeHtml(t.path)} <span class="text-gray-500">${t.score}</span>`)
+                  .join(" · ") + (d.semantic ? " · <i>+semantic</i>" : "")
+              );
+            case "expand":
+              return `${d.candidates} candidates` + ((d.added || []).length
+                ? ` · +${d.added.map((a) => `${escapeHtml(a.path)} <span class="text-gray-500">(${a.role})</span>`).join(", ")}`
+                : "");
+            case "pack":
+              return `~${(d.used_tokens || 0).toLocaleString()} / ${d.budget.toLocaleString()} tokens · ${escapeHtml(
+                Object.entries(d.by_tier || {}).map(([k, v]) => `${v} ${k}`).join(", ")
+              )}`;
+            case "gap_check":
+              return (d.added || []).length
+                ? "added " + d.added.map((a) => escapeHtml(a.path)).join(", ")
+                : "nothing essential missing";
+            case "compile":
+              return `PROMPT.txt ~${d.used_tokens.toLocaleString()} tokens · ${d.files} files` +
+                (d.secrets_redacted ? ` · <span class="text-yellow-400">${d.secrets_redacted} secret-looking string(s) redacted</span>` : "");
+            default:
+              return escapeHtml(JSON.stringify(d).slice(0, 160));
+          }
+        }
+
+        function addCtxTrace(stage, detailHtml, isError = false) {
+          ctxUI.trace.insertAdjacentHTML(
+            "beforeend",
+            `<div class="p-2 rounded bg-gray-900/60 border mongodb-border ${isError ? "text-red-400" : ""}">
+               <div class="font-semibold ${isError ? "" : "text-green-400"}">${escapeHtml(
+                 CTX_STAGE_LABELS[stage] || stage
+               )}</div>
+               <div class="mt-0.5 break-words">${detailHtml}</div>
+             </div>`
+          );
+        }
+
+        function renderCtxPreview() {
+          if (!ctxResult) return;
+          ctxUI.preview.textContent =
+            ctxTab === "prompt" ? ctxResult.prompt_txt : ctxResult.context_md;
+          document.querySelectorAll(".ctx-tab").forEach((b) => {
+            const active = b.dataset.ctxTab === ctxTab;
+            b.classList.toggle("bg-gray-700", active);
+            b.classList.toggle("text-white", active);
+            b.classList.toggle("mongodb-dark-bg", !active);
+            b.classList.toggle("border", !active);
+          });
+        }
+
+        function renderCtxResult(r) {
+          ctxResult = r;
+          const pct = Math.min(100, Math.round((r.used_tokens / r.budget) * 100));
+          const tiers = Object.entries(r.stats.by_tier)
+            .filter(([, n]) => n > 0)
+            .map(([t, n]) => `${n} ${t}`)
+            .join(" · ");
+          ctxUI.stats.innerHTML = `
+            <div class="flex items-center justify-between text-xs mb-1">
+              <span><b class="text-white">~${r.used_tokens.toLocaleString()}</b> / ${r.budget.toLocaleString()} tokens · intent <b>${escapeHtml(r.intent)}</b></span>
+              <span class="text-gray-400">${escapeHtml(tiers)}</span>
+            </div>
+            <div class="w-full bg-gray-700 rounded-full h-1.5"><div class="h-1.5 rounded-full mongodb-green-bg" style="width:${pct}%"></div></div>`;
+          ctxUI.selections.innerHTML = r.selections
+            .map((s) => {
+              const style = CTX_TIER_STYLE[s.tier] || CTX_TIER_STYLE.dropped;
+              const where = s.tier === "snippets" && s.lines.length
+                ? `<span class="text-xs text-gray-500 truncate" title="L${s.lines.map((l) => l.join("-")).join(", L")}">L${s.lines.map((l) => l.join("-")).join(", L")}</span>`
+                : "";
+              return `<div class="p-2 rounded-md bg-gray-900/50 border mongodb-border ${s.tier === "dropped" ? "opacity-60" : ""}">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span class="text-[10px] font-bold px-1.5 py-0.5 rounded flex-shrink-0 ${style.cls}">${style.label}</span>
+                    <span class="font-mono text-sm flex-shrink-0">${escapeHtml(s.path)}</span>${where}
+                  </div>
+                  <span class="text-xs text-gray-400 flex-shrink-0">${s.role} · ~${s.tokens.toLocaleString()}tk</span>
+                </div>
+                <div class="text-xs text-gray-400 mt-1">${escapeHtml(s.reasons.join(" · "))}</div>
+              </div>`;
+            })
+            .join("");
+          [ctxUI.copyPrompt, ctxUI.copyMd, ctxUI.download, ctxUI.apply].forEach(
+            (b) => (b.disabled = false)
+          );
+          renderCtxPreview();
+        }
+
+        async function runCtx() {
+          const task = ctxUI.task.value.trim();
+          if (!task || ctxRunning || !currentSessionId) {
+            if (!task) ctxUI.task.focus();
+            return;
+          }
+          ctxRunning = true;
+          ctxUI.runBtn.disabled = true;
+          ctxUI.runBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-2"></i>Engineering...`;
+          ctxUI.trace.innerHTML = "";
+          try {
+            const res = await fetch("/context/engineer", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId: currentSessionId,
+                task,
+                intent: ctxUI.intent.value,
+                budget: parseInt(ctxUI.budget.value, 10),
+                useLlm: ctxUI.useLlm.checked,
+                useIndex: ctxUI.useIndex.checked,
+                pinned: ctxUI.usePins.checked ? getSelectedCodeItems() : {},
+              }),
+            });
+            if (!res.ok) {
+              const data = await res.json();
+              throw new Error(data.error || "Context engineering failed to start.");
+            }
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const parts = buffer.split("\n\n");
+              buffer = parts.pop();
+              for (const part of parts) {
+                if (!part.startsWith("data:")) continue;
+                const ev = JSON.parse(part.slice(5).trim());
+                if (ev.type === "step") addCtxTrace(ev.stage, ctxTraceDetail(ev.stage, ev.detail || {}));
+                else if (ev.type === "result") renderCtxResult(ev.result);
+                else if (ev.type === "error") addCtxTrace("error", escapeHtml(ev.error), true);
+              }
+            }
+          } catch (e) {
+            addCtxTrace("error", escapeHtml(e.message), true);
+          } finally {
+            ctxRunning = false;
+            ctxUI.runBtn.disabled = false;
+            ctxUI.runBtn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles mr-2"></i>Engineer context`;
+          }
+        }
+
+        // --- Gemini round trip: compile -> paste into Gemini -> paste answer back
+        let lastGemini = { task: "", outputMode: "cursor_edits" };
+
+        async function compileForGemini({ task, outputMode, button, statusEl } = {}) {
+          task = (task ?? ctxUI.task.value).trim();
+          outputMode = outputMode || ctxUI.outputMode.value || "cursor_edits";
+          button = button || ctxUI.copyGemini;
+          statusEl = statusEl || ctxUI.stats;
+          if (!task || !currentSessionId) {
+            if (!task) ctxUI.task.focus();
+            ctxFlash(button, '<i class="fa-solid fa-xmark mr-1"></i>Task required');
+            return null;
+          }
+
+          // "Pin my current selections" decides whether hand-picked context ships at all;
+          // the server pins those files into auto-retrieval and de-duplicates them.
+          const usePins = ctxUI.usePins.checked;
+          const original = button.innerHTML;
+          button.disabled = true;
+          button.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2"></i>Compiling...';
+          try {
+            const response = await fetch("/gemini/compile", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId: currentSessionId,
+                task,
+                budget: parseInt(ctxUI.budget.value, 10),
+                outputMode,
+                includeTree: true,
+                autoExpand: true,
+                useLlm: false,
+                useIndex: ctxUI.useIndex.checked,
+                intent: ctxUI.intent.value,
+                selected_items: usePins ? getSelectedCodeItems() : {},
+                selected_summaries: usePins ? getSelectedSummaryItems() : [],
+                custom_snippets: usePins
+                  ? customContextSnippets.map(({ id, ...snippet }) => snippet)
+                  : [],
+              }),
+            });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || "Failed to compile context");
+
+            await navigator.clipboard.writeText(data.geminiPrompt);
+            lastGemini = { task, outputMode: data.outputMode };
+            const parts = [
+              `Copied <b class="text-white">~${data.approxTokens.toLocaleString()}</b> / ${data.budgetTokens.toLocaleString()} tokens for Gemini`,
+              `${data.pinnedCount} explicit · ${data.autoCount} auto-retrieved`,
+            ];
+            if (data.secretsRedacted) parts.push(`${data.secretsRedacted} secret(s) redacted`);
+            let html = parts.join(" · ");
+            if (data.overBudget)
+              html += `<div class="text-yellow-400 text-xs mt-1">Explicit context exceeds the budget; consider fewer @mentions.</div>`;
+            if (data.resolvedMentions?.length)
+              html += `<div class="text-xs text-gray-400 mt-1">${data.resolvedMentions.map(escapeHtml).join(" · ")}</div>`;
+            if (data.engineerMeta?.error)
+              html += `<div class="text-yellow-400 text-xs mt-1">${escapeHtml(data.engineerMeta.error)}</div>`;
+            html += `<div class="text-xs text-gray-400 mt-1">Paste into Gemini, then bring the answer back with <b>Insert Gemini answer</b>.</div>`;
+            statusEl.innerHTML = html;
+            ctxFlash(button, '<i class="fa-solid fa-check mr-1"></i>Copied for Gemini');
+            return data;
+          } catch (error) {
+            ctxFlash(button, '<i class="fa-solid fa-xmark mr-1"></i>Copy failed');
+            statusEl.innerHTML = `<span class="text-red-400">${escapeHtml(error.message)}</span>`;
+            return null;
+          } finally {
+            button.disabled = false;
+            setTimeout(() => {
+              if (!button.disabled) button.innerHTML = original;
+            }, 1700);
+          }
+        }
+
+        const gemUI = {
+          modal: document.getElementById("gem-modal"),
+          headerBtn: document.getElementById("gemini-answer-btn"),
+          closeBtn: document.getElementById("gem-close-btn"),
+          answer: document.getElementById("gem-answer"),
+          previewBtn: document.getElementById("gem-preview-btn"),
+          chatBtn: document.getElementById("gem-chat-btn"),
+          followups: document.getElementById("gem-followups"),
+          stats: document.getElementById("gem-stats"),
+          applyBtn: document.getElementById("gem-apply-btn"),
+          undoBtn: document.getElementById("gem-undo-btn"),
+          patchBtn: document.getElementById("gem-patch-btn"),
+          repairBtn: document.getElementById("gem-repair-btn"),
+          results: document.getElementById("gem-results"),
+        };
+        let gemPreview = null;
+        let gemPreviewAnswer = "";
+        let gemUndoDepth = 0;
+        let gemBusy = false;
+
+        const GEM_STATUS = {
+          ok: { label: "READY", cls: "bg-green-700 text-green-100" },
+          error: { label: "BLOCKED", cls: "bg-red-800 text-red-100" },
+          unchanged: { label: "ALREADY APPLIED", cls: "bg-gray-700 text-gray-200" },
+          applied: { label: "APPLIED", cls: "bg-blue-700 text-blue-100" },
+        };
+
+        function openGem() {
+          closeCtx();
+          gemUI.modal.classList.remove("hidden");
+          gemUI.undoBtn.disabled = gemUndoDepth === 0;
+          gemUI.answer.focus();
+        }
+        function closeGem() {
+          gemUI.modal.classList.add("hidden");
+        }
+
+        function renderGemDiff(diff) {
+          return diff
+            .split("\n")
+            .map((line) => {
+              let cls = "text-gray-400";
+              if (line.startsWith("+++") || line.startsWith("---")) cls = "text-gray-500";
+              else if (line.startsWith("+")) cls = "text-green-400 bg-green-900/20";
+              else if (line.startsWith("-")) cls = "text-red-400 bg-red-900/20";
+              else if (line.startsWith("@@")) cls = "text-cyan-400";
+              return `<span class="${cls}">${escapeHtml(line) || " "}</span>`;
+            })
+            .join("\n");
+        }
+
+        function gemEditErrors(file) {
+          return (file.edits || [])
+            .filter((e) => e.status === "error")
+            .map((e) => {
+              const closest = e.closest
+                ? `<details class="mt-1"><summary class="cursor-pointer text-gray-400">Closest current text (lines ${e.closest.start}-${e.closest.end}, ${Math.round(e.closest.similarity * 100)}% similar)</summary><pre class="modal-code-preview text-xs whitespace-pre-wrap mt-1">${escapeHtml(e.closest.text)}</pre></details>`
+                : "";
+              const search = e.search
+                ? `<details class="mt-1"><summary class="cursor-pointer text-gray-400">Gemini's SEARCH text</summary><pre class="modal-code-preview text-xs whitespace-pre-wrap mt-1">${escapeHtml(e.search)}</pre></details>`
+                : "";
+              return `<div class="text-xs text-red-300 mt-1">Edit #${e.index} (${escapeHtml(e.kind)}, answer line ${e.line}): ${escapeHtml(e.error)}${closest}${search}</div>`;
+            })
+            .join("");
+        }
+
+        function renderGem(p) {
+          const counts = { ok: 0, error: 0, unchanged: 0 };
+          p.files.forEach((f) => (counts[f.status] = (counts[f.status] || 0) + 1));
+          const bits = [];
+          if (counts.ok) bits.push(`<b class="text-green-400">${counts.ok} ready</b>`);
+          if (counts.error) bits.push(`<b class="text-red-400">${counts.error} blocked</b>`);
+          if (counts.unchanged) bits.push(`${counts.unchanged} already applied`);
+          if (p.problems.length) bits.push(`<b class="text-red-400">${p.problems.length} unusable block(s)</b>`);
+          let stats = p.editCount
+            ? `${p.editCount} edit block(s) → ${bits.join(" · ")}`
+            : "No edit blocks found — this looks like an analysis answer. <b>Add to chat</b> keeps it in context.";
+          if (!p.canApply && p.applyBlockedReason)
+            stats += `<div class="text-yellow-400 text-xs mt-1">${escapeHtml(p.applyBlockedReason)}</div>`;
+          (p.notes || []).forEach((n) => (stats += `<div class="text-xs text-gray-400 mt-1">${escapeHtml(n)}</div>`));
+          gemUI.stats.innerHTML = stats;
+
+          const problems = p.problems
+            .map(
+              (pr) => `<div class="p-2 rounded border border-red-800 bg-red-900/20 text-xs text-red-300">
+                 Edit #${pr.index} (${escapeHtml(pr.kind)}, answer line ${pr.line}${pr.path ? `, path <code>${escapeHtml(pr.path)}</code>` : ""}): ${escapeHtml(pr.error)}
+               </div>`
+            )
+            .join("");
+          const files = p.files
+            .map((f, i) => {
+              const st = GEM_STATUS[f.status] || GEM_STATUS.error;
+              const canPick = f.status === "ok" && p.canApply;
+              const warnings = (f.warnings || [])
+                .map((w) => `<div class="text-xs text-yellow-400 mt-1"><i class="fa-solid fa-triangle-exclamation mr-1"></i>${escapeHtml(w)}</div>`)
+                .join("");
+              const err = f.status === "error" && f.error ? `<div class="text-xs text-red-300 mt-1">${escapeHtml(f.error)}</div>` : "";
+              const diff = f.diff
+                ? `<pre class="modal-code-preview text-xs whitespace-pre overflow-x-auto max-h-[45vh] overflow-y-auto mt-2">${renderGemDiff(f.diff)}</pre>`
+                : "";
+              return `<div class="p-3 rounded-md bg-gray-900/60 border mongodb-border" data-gem-file="${i}">
+                 <div class="flex items-center gap-2 flex-wrap">
+                   <input type="checkbox" class="gem-pick h-4 w-4 rounded" data-path="${escapeHtml(f.path)}" ${canPick ? "checked" : "disabled"} />
+                   <span class="font-mono text-sm text-white break-all">${escapeHtml(f.path)}</span>
+                   <span class="gem-badge px-1.5 py-0.5 rounded text-[10px] font-bold ${st.cls}">${st.label}</span>
+                   ${f.created ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-700 text-purple-100">NEW FILE</span>' : ""}
+                   ${f.status === "ok" ? `<span class="text-xs text-green-400">+${f.added}</span><span class="text-xs text-red-400">-${f.removed}</span>` : ""}
+                 </div>${warnings}${err}${gemEditErrors(f)}${diff}
+               </div>`;
+            })
+            .join("");
+          gemUI.results.innerHTML = problems + files || "";
+
+          [gemUI.applyBtn, gemUI.patchBtn, gemUI.repairBtn].forEach((b) => b.classList.remove("hidden"));
+          gemUI.applyBtn.disabled = !(p.canApply && counts.ok);
+          gemUI.patchBtn.disabled = !p.patch;
+          gemUI.repairBtn.disabled = !p.repairPrompt;
+          gemUI.undoBtn.disabled = gemUndoDepth === 0;
+          renderGemFollowups(p);
+        }
+
+        function renderGemFollowups(p) {
+          const out = [];
+          if (p.needContext?.length) {
+            const tokens = p.needContext.map((t) => "@" + t).join(" ");
+            out.push(`<div class="p-2 rounded border mongodb-border text-xs text-gray-300">
+                Gemini asked for more context: <span class="font-mono">${escapeHtml(tokens)}</span>
+                <button id="gem-followup-btn" class="mt-2 w-full px-3 py-1.5 rounded-md mongodb-green-bg mongodb-green-bg-hover font-semibold"><i class="fa-brands fa-google mr-1"></i>Copy follow-up prompt with these</button>
+              </div>`);
+          }
+          if (p.nextTask) {
+            out.push(`<div class="p-2 rounded border mongodb-border text-xs text-gray-300">
+                <b>NEXT_TASK:</b> ${escapeHtml(p.nextTask)}
+                <button id="gem-nexttask-btn" class="mt-2 w-full px-3 py-1.5 rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 font-semibold">Load into Smart Context</button>
+              </div>`);
+          }
+          gemUI.followups.innerHTML = out.join("");
+          document.getElementById("gem-followup-btn")?.addEventListener("click", (e) => {
+            const base = lastGemini.task || ctxUI.task.value.trim() || "Continue the previous task.";
+            compileForGemini({
+              task: `${base}\n\nAdditional context you requested: ${p.needContext.map((t) => "@" + t).join(" ")}`,
+              outputMode: lastGemini.outputMode,
+              button: e.currentTarget,
+              statusEl: gemUI.stats,
+            });
+          });
+          document.getElementById("gem-nexttask-btn")?.addEventListener("click", () => {
+            ctxUI.task.value = p.nextTask;
+            ctxUI.outputMode.value = "cursor_edits";
+            closeGem();
+            openCtx();
+          });
+        }
+
+        async function previewGem() {
+          const answer = gemUI.answer.value;
+          if (!answer.trim() || !currentSessionId || gemBusy) {
+            if (!answer.trim()) gemUI.answer.focus();
+            return;
+          }
+          gemBusy = true;
+          gemUI.previewBtn.disabled = true;
+          gemUI.previewBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2"></i>Checking...';
+          try {
+            const res = await fetch("/gemini/answer/preview", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId: currentSessionId,
+                answer,
+                task: lastGemini.task,
+                outputMode: lastGemini.outputMode,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "Preview failed.");
+            gemPreview = data;
+            gemPreviewAnswer = answer;
+            gemUndoDepth = data.undoDepth || 0;
+            renderGem(data);
+          } catch (e) {
+            gemUI.stats.innerHTML = `<span class="text-red-400">${escapeHtml(e.message)}</span>`;
+          } finally {
+            gemBusy = false;
+            gemUI.previewBtn.disabled = false;
+            gemUI.previewBtn.innerHTML = '<i class="fa-solid fa-magnifying-glass mr-2"></i>Preview edits';
+          }
+        }
+
+        // Re-sync the in-browser file cache (and the tree, if files appeared or vanished).
+        async function syncGemFiles(changes) {
+          let treeChanged = false;
+          await Promise.all(
+            changes.map(async (c) => {
+              if (c.deleted) {
+                delete scannedFilesData[c.path];
+                treeChanged = true;
+                return;
+              }
+              if (!scannedFilesData[c.path]) treeChanged = true;
+              try {
+                const r = await fetch("/file_content", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ sessionId: currentSessionId, path: c.path }),
+                });
+                const d = await r.json();
+                if (r.ok)
+                  scannedFilesData[c.path] = {
+                    ...(scannedFilesData[c.path] || { tags: [] }),
+                    content: d.content,
+                    char_count: d.char_count,
+                  };
+              } catch (e) {}
+            })
+          );
+          if (treeChanged) {
+            const files = Object.entries(scannedFilesData)
+              .map(([path, d]) => ({ path, ...d, tags: d.tags || [] }))
+              .sort((a, b) => a.path.localeCompare(b.path));
+            renderFileTree(buildTreeFromPaths(files), ui.fileTree);
+            applyFileTreeFilter();
+          }
+          updateChatUI();
+        }
+
+        async function applyGem() {
+          if (!gemPreview || gemBusy) return;
+          if (gemUI.answer.value !== gemPreviewAnswer) {
+            gemUI.stats.innerHTML = '<span class="text-yellow-400">The answer changed since the preview — preview again before applying.</span>';
+            return;
+          }
+          const paths = Array.from(gemUI.results.querySelectorAll(".gem-pick:checked")).map((cb) => cb.dataset.path);
+          if (!paths.length) return;
+          const baseHashes = {};
+          gemPreview.files.forEach((f) => {
+            if (paths.includes(f.path)) baseHashes[f.path] = f.baseHash;
+          });
+          gemBusy = true;
+          gemUI.applyBtn.disabled = true;
+          try {
+            const res = await fetch("/gemini/answer/apply", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId: currentSessionId, answer: gemPreviewAnswer, paths, baseHashes }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "Apply failed.");
+            gemUndoDepth = data.undoDepth;
+            const appliedFiles = gemPreview.files.filter((f) => paths.includes(f.path));
+            gemPreview = null;
+            gemUI.results.querySelectorAll(".gem-pick").forEach((cb) => {
+              if (paths.includes(cb.dataset.path)) {
+                const badge = cb.parentElement.querySelector(".gem-badge");
+                badge.textContent = GEM_STATUS.applied.label;
+                badge.className = `gem-badge px-1.5 py-0.5 rounded text-[10px] font-bold ${GEM_STATUS.applied.cls}`;
+              }
+              cb.checked = false;
+              cb.disabled = true;
+            });
+            [gemUI.applyBtn, gemUI.patchBtn, gemUI.repairBtn].forEach((b) => b.classList.add("hidden"));
+            gemUI.undoBtn.disabled = false;
+            gemUI.stats.innerHTML =
+              `<b class="text-green-400"><i class="fa-solid fa-circle-check mr-1"></i>Applied ${data.applied.length} file(s).</b> ` +
+              `Choose a next step below.${data.reindexing ? " Re-indexing in the background." : ""}`;
+            await syncGemFiles(data.applied);
+            renderGemNextSteps(appliedFiles);
+          } catch (e) {
+            gemUI.stats.innerHTML = `<span class="text-red-400">${escapeHtml(e.message)}</span>`;
+            gemUI.applyBtn.disabled = false;
+          } finally {
+            gemBusy = false;
+          }
+        }
+
+        // After an apply, make the next move obvious: verify, continue, or discuss.
+        function renderGemNextSteps(files) {
+          const appliedPaths = files.map((f) => f.path);
+          const mentions = appliedPaths.map((p) => "@" + p).join(" ");
+          const diffText = files.map((f) => f.diff).join("");
+          const list = files
+            .map((f) => `<code class="text-white">${escapeHtml(f.path)}</code> <span class="text-green-400">+${f.added}</span> <span class="text-red-400">-${f.removed}</span>`)
+            .join(" · ");
+          const card = document.createElement("div");
+          card.className = "p-4 rounded-lg border border-green-700 bg-green-900/20 space-y-3";
+          card.innerHTML = `
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <div class="font-semibold text-green-300"><i class="fa-solid fa-circle-check mr-1"></i>Changes are on disk</div>
+                <div class="text-xs text-gray-300 mt-1">${list}</div>
+              </div>
+              <button data-next="undo" class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 whitespace-nowrap">
+                <i class="fa-solid fa-rotate-left mr-1"></i>Undo
+              </button>
+            </div>
+            <div class="text-sm font-semibold text-white">What's next?</div>
+            <div class="space-y-2">
+              <div class="flex flex-col sm:flex-row sm:items-center gap-3 p-3 rounded-md mongodb-dark-bg border mongodb-border">
+                <div class="flex-1 min-w-0">
+                  <div class="font-semibold text-sm"><i class="fa-solid fa-shield-halved mr-1 text-green-400"></i>1 · Verify the change with Gemini</div>
+                  <div class="text-xs text-gray-400 mt-0.5">Copies a review prompt of the edited files and the diff. Paste it into Gemini, then paste its answer back here.</div>
+                </div>
+                <button data-next="verify" class="px-3 py-2 text-xs font-semibold rounded-md mongodb-green-bg mongodb-green-bg-hover whitespace-nowrap">
+                  <i class="fa-brands fa-google mr-1"></i>Copy review prompt
+                </button>
+              </div>
+              <div class="p-3 rounded-md mongodb-dark-bg border mongodb-border space-y-2">
+                <div>
+                  <div class="font-semibold text-sm"><i class="fa-solid fa-forward mr-1 text-green-400"></i>2 · Keep going</div>
+                  <div class="text-xs text-gray-400 mt-0.5">Describe the next change; the prompt includes what was just applied.</div>
+                </div>
+                <div class="flex flex-col sm:flex-row gap-2">
+                  <textarea data-next="task" rows="2" placeholder="e.g. Add verify_password() for the new salt$hash format"
+                    class="flex-1 p-2 rounded bg-gray-800 border mongodb-border text-xs focus:outline-none focus:ring-2 focus:ring-green-500"></textarea>
+                  <button data-next="copy" class="px-3 py-2 text-xs font-semibold rounded-md mongodb-green-bg mongodb-green-bg-hover whitespace-nowrap self-stretch sm:self-auto">
+                    <i class="fa-brands fa-google mr-1"></i>Copy next prompt
+                  </button>
+                </div>
+              </div>
+              <div class="flex flex-col sm:flex-row sm:items-center gap-3 p-3 rounded-md mongodb-dark-bg border mongodb-border">
+                <div class="flex-1 min-w-0">
+                  <div class="font-semibold text-sm"><i class="fa-solid fa-comments mr-1 text-green-400"></i>3 · Discuss it here</div>
+                  <div class="text-xs text-gray-400 mt-0.5">Posts the diff to chat and selects the changed files as context.</div>
+                </div>
+                <button data-next="chat" class="px-3 py-2 text-xs font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 whitespace-nowrap">
+                  <i class="fa-solid fa-arrow-right mr-1"></i>Open in chat
+                </button>
+              </div>
+            </div>
+            <div class="text-xs text-gray-500">
+              After copying a prompt: paste it into Gemini, paste the answer back here, then Preview → Apply again.
+              <button data-next="reset" class="underline hover:text-white ml-1">Start over with a new answer</button>
+            </div>`;
+          gemUI.results.prepend(card);
+          card.scrollIntoView({ behavior: "smooth", block: "start" });
+          const el = (name) => card.querySelector(`[data-next="${name}"]`);
+          const startNextRound = () => {
+            gemUI.answer.value = "";
+            gemUI.followups.innerHTML = "";
+          };
+
+          el("undo").addEventListener("click", undoGem);
+          el("verify").addEventListener("click", async (e) => {
+            const ok = await compileForGemini({
+              task: `Review the change you just made for this task: "${lastGemini.task || "the previous task"}". ` +
+                `Check the edited code ${mentions} and the diff @diff for bugs, regressions, missed callers and security issues. ` +
+                `Emit fixes only where needed.`,
+              outputMode: "review",
+              button: e.currentTarget,
+              statusEl: gemUI.stats,
+            });
+            if (ok) startNextRound();
+          });
+          el("copy").addEventListener("click", async (e) => {
+            const next = el("task");
+            if (!next.value.trim()) return next.focus();
+            const ok = await compileForGemini({
+              task: `${next.value.trim()}\n\nThis builds on the change just applied to ${mentions} (see @diff).`,
+              outputMode: "cursor_edits",
+              button: e.currentTarget,
+              statusEl: gemUI.stats,
+            });
+            if (ok) startNextRound();
+          });
+          el("task").addEventListener("keydown", (e) => {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) el("copy").click();
+          });
+          el("chat").addEventListener("click", () => {
+            appliedPaths.forEach((p) => {
+              const detail = Array.from(ui.fileTree.querySelectorAll('details[data-type="file-item"]')).find(
+                (d) => d.dataset.path === p
+              );
+              const cb = detail?.querySelector('input[data-type="file-code"]');
+              if (cb && !cb.checked) {
+                cb.checked = true;
+                cb.dispatchEvent(new Event("change", { bubbles: true }));
+              }
+            });
+            const fence = diffText.includes("```") ? "````" : "```";
+            createMessage(
+              "assistant",
+              `**Applied Gemini edits** to ${appliedPaths.map((p) => "`" + p + "`").join(", ")}.\n\n` +
+                `${fence}diff\n${diffText}${fence}\n\nThe changed files are selected as context. Ask anything about them.`
+            );
+            renderActiveConversation();
+            updateChatUI();
+            closeGem();
+            ui.messageInput.focus();
+          });
+          el("reset").addEventListener("click", () => {
+            startNextRound();
+            [gemUI.applyBtn, gemUI.patchBtn, gemUI.repairBtn].forEach((b) => {
+              b.classList.remove("hidden");
+              b.disabled = true;
+            });
+            gemUI.results.innerHTML = "";
+            gemUI.stats.innerHTML = "Paste an answer and hit <strong>Preview edits</strong>.";
+            gemUI.answer.focus();
+          });
+        }
+
+        async function undoGem() {
+          if (gemBusy || !currentSessionId) return;
+          gemBusy = true;
+          gemUI.undoBtn.disabled = true;
+          try {
+            const res = await fetch("/gemini/answer/undo", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId: currentSessionId }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "Undo failed.");
+            gemUndoDepth = data.undoDepth;
+            gemUI.stats.innerHTML = `<b class="text-green-400"><i class="fa-solid fa-rotate-left mr-1"></i>Restored ${data.restored.length} file(s):</b> ${data.restored
+              .map((r) => `<code>${escapeHtml(r.path)}</code>${r.deleted ? " (removed)" : ""}`)
+              .join(", ")}. ${gemUI.answer.value.trim()
+                ? "Click <b>Preview edits</b> to re-apply, or paste a new answer."
+                : "Paste Gemini's next answer to continue."}`;
+            gemUI.results.innerHTML = "";
+            [gemUI.applyBtn, gemUI.patchBtn, gemUI.repairBtn].forEach((b) => {
+              b.classList.remove("hidden");
+              b.disabled = true;
+            });
+            await syncGemFiles(data.restored);
+          } catch (e) {
+            gemUI.stats.innerHTML = `<span class="text-red-400">${escapeHtml(e.message)}</span>`;
+          } finally {
+            gemBusy = false;
+            gemUI.undoBtn.disabled = gemUndoDepth === 0;
+          }
+        }
+
+        function addGemToChat() {
+          const answer = gemUI.answer.value.trim();
+          if (!answer || !activeConversationId) return;
+          createMessage("assistant", `**Gemini** _(pasted answer)_\n\n${answer}`);
+          renderActiveConversation();
+          updateChatUI();
+          closeGem();
+        }
+
+        function ctxFlash(btn, html) {
+          const original = btn.innerHTML;
+          btn.innerHTML = html;
+          setTimeout(() => (btn.innerHTML = original), 1600);
+        }
+        async function ctxCopy(btn, text) {
+          try {
+            await navigator.clipboard.writeText(text);
+            ctxFlash(btn, '<i class="fa-solid fa-check mr-1"></i>Copied');
+          } catch (e) {
+            ctxFlash(btn, '<i class="fa-solid fa-xmark mr-1"></i>Copy failed');
+          }
+        }
+        function ctxDownload(name, text) {
+          const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = name;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+
+        // Replace the Build Context selection with the engineered pack: full files
+        // and snippets map onto tree checkboxes, skeletons become custom snippets.
+        async function applyCtxToBuilder() {
+          if (!ctxResult) return;
+          ui.fileTree.querySelectorAll("input[type='checkbox']").forEach((cb) => {
+            cb.checked = false;
+            cb.indeterminate = false;
+          });
+          customContextSnippets = customContextSnippets.filter((s) => !s.auto);
+          const fileDetails = (path) =>
+            Array.from(ui.fileTree.querySelectorAll('details[data-type="file-item"]')).find(
+              (d) => d.dataset.path === path
+            );
+          let applied = 0;
+          for (const s of ctxResult.selections) {
+            if (s.tier === "skeleton" && s.content) {
+              customContextSnippets.push({
+                id: `ctx-${Date.now()}-${applied}`,
+                path: s.path,
+                source: `SKELETON: ${s.path}`,
+                content: s.content,
+                auto: true,
+              });
+              applied++;
+              continue;
+            }
+            if (s.tier !== "full" && s.tier !== "snippets") continue;
+            const details = fileDetails(s.path);
+            if (!details) continue;
+            const fileCb = details.querySelector('input[data-type="file-code"]');
+            if (s.tier === "full") {
+              fileCb.checked = true;
+              details.querySelectorAll('input[data-type="item-code"]').forEach((cb) => (cb.checked = true));
+            } else {
+              if (details.loadStructure) await details.loadStructure();
+              const items = details.querySelectorAll('input[data-type="item-code"]');
+              let checked = 0;
+              items.forEach((cb) => {
+                cb.checked = s.items.includes(cb.value);
+                if (cb.checked) checked++;
+              });
+              fileCb.checked = checked > 0 && checked === items.length;
+              fileCb.indeterminate = checked > 0 && checked < items.length;
+            }
+            let folder = details.parentElement?.closest(".folder-item");
+            while (folder) {
+              folder.open = true;
+              folder = folder.parentElement?.closest(".folder-item");
+            }
+            updateParentCheckboxes(details);
+            applied++;
+          }
+          updateChatUI();
+          ctxFlash(ctxUI.apply, `<i class="fa-solid fa-check mr-1"></i>Applied ${applied}`);
+        }
+
+        ctxUI.btn.addEventListener("click", openCtx);
+        ctxUI.autoBtn.addEventListener("click", openCtx);
+        ctxUI.closeBtn.addEventListener("click", closeCtx);
+        ctxUI.modal.addEventListener("click", (e) => {
+          if (e.target === ctxUI.modal && !ctxRunning) closeCtx();
+        });
+        ctxUI.runBtn.addEventListener("click", runCtx);
+        ctxUI.copyGemini.addEventListener("click", () => compileForGemini());
+        ctxUI.openGeminiAnswer.addEventListener("click", openGem);
+        gemUI.headerBtn.addEventListener("click", openGem);
+        gemUI.closeBtn.addEventListener("click", closeGem);
+        gemUI.modal.addEventListener("click", (e) => {
+          if (e.target === gemUI.modal && !gemBusy) closeGem();
+        });
+        gemUI.previewBtn.addEventListener("click", previewGem);
+        gemUI.answer.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) previewGem();
+        });
+        gemUI.applyBtn.addEventListener("click", applyGem);
+        gemUI.undoBtn.addEventListener("click", undoGem);
+        gemUI.chatBtn.addEventListener("click", addGemToChat);
+        gemUI.patchBtn.addEventListener("click", () => gemPreview?.patch && ctxDownload("gemini-answer.patch", gemPreview.patch));
+        gemUI.repairBtn.addEventListener("click", () => gemPreview?.repairPrompt && ctxCopy(gemUI.repairBtn, gemPreview.repairPrompt));
+        ctxUI.task.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) runCtx();
+        });
+        document.querySelectorAll(".ctx-tab").forEach((b) =>
+          b.addEventListener("click", () => {
+            ctxTab = b.dataset.ctxTab;
+            renderCtxPreview();
+          })
+        );
+        ctxUI.copyPrompt.addEventListener("click", () =>
+          ctxResult && ctxCopy(ctxUI.copyPrompt, ctxResult.prompt_txt)
+        );
+        ctxUI.copyMd.addEventListener("click", () =>
+          ctxResult && ctxCopy(ctxUI.copyMd, ctxResult.context_md)
+        );
+        ctxUI.download.addEventListener("click", () => {
+          if (!ctxResult) return;
+          ctxDownload("PROMPT.txt", ctxResult.prompt_txt);
+          setTimeout(() => ctxDownload("context.md", ctxResult.context_md), 300);
+        });
+        ctxUI.apply.addEventListener("click", applyCtxToBuilder);
 
         // --- Initial Setup ---
         resetForNewScan();

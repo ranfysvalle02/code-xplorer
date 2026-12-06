@@ -62,6 +62,183 @@ hits), **expand** (pull referenced entities), a **sufficiency** check that can
 loop for more context, then **draft**, and finally **verify** citations and
 grounding (revising once if something isn't supported by the retrieved code).
 
+### Context engineer: the perfect `PROMPT.txt`, every time
+
+Sometimes you don't want *this* app to answer — you want to hand the problem to
+another model or coding tool (Claude, ChatGPT, Cursor, Copilot...) with exactly
+the right context and nothing else. Click **Smart Context** (top-right, or
+**Auto-pick** in *Build Context*), describe the task, pick a token budget, and
+the context engineer compiles a paste-ready **`PROMPT.txt`** plus a
+human-readable **`context.md`**.
+
+It doesn't dump search hits until a character cap. Every candidate file gets one
+of four **fidelity tiers**, packed into your budget:
+
+| Tier | What's included | Typical use |
+|---|---|---|
+| **full** | the whole file | primary edit targets, small files |
+| **snippets** | import header + module-level state + the exact functions/classes (line ranges, decorators included) | big files where only a few units matter |
+| **skeleton** | signatures, types, fields, short docstrings — bodies elided | dependencies: exact API contracts at ~10–20% of the tokens |
+| **summary** | a one-line purpose in the repo map | peripheral files |
+
+How it chooses (each stage is streamed as a trace, like the chat agent):
+
+1. **Analyze** — a deterministic repo index: functions/classes, a symbol table,
+   the local import graph, and an identifier-aware BM25 index (no LLM needed).
+2. **Plan** — intent (implement / debug / refactor / review / explain), keywords,
+   and likely files/symbols from the fast model; explicit wording in your task
+   always wins over the model's guess.
+3. **Retrieve** — lexical BM25 + hybrid vector/full-text search + *verbatim
+   mentions* (file names, `symbols`, routes like `/chat/stream`, quoted error
+   messages) + git signals (uncommitted changes; recent commits when debugging).
+4. **Expand** — follow the code: skeletons of imported modules, definitions of
+   functions the hot code actually calls, callers (for refactors), related tests,
+   and — for debugging — the code that *mutates* the shared state the hot code
+   reads (that's usually where the root cause hides).
+5. **Pack** — a budget knapsack: under pressure files are *demoted*
+   (full → snippets → skeleton → summary) instead of dropped; spare budget
+   *promotes* the most valuable pieces, and near-complete snippet sets coalesce
+   into the full file.
+6. **Gap check** — the fast model names anything an engineer would still have to
+   guess; suggestions are only accepted if they're grounded in retrieval scores,
+   the import graph, or code already in the pack.
+7. **Compile** — `PROMPT.txt` puts contracts first, primary code last (closest
+   to the task), the task at both ends, and intent-specific instructions;
+   `context.md` adds a *receipt* for every block explaining why it's there.
+
+**Apply to builder** loads the same pack into the file tree (full files and
+snippets as checkboxes, skeletons as custom snippets), so you can also chat with
+it here. Your current selections are pinned into the pack by default.
+
+**Secrets never ship:** `.env*` files (except `*.example`/`*.sample`), key and
+credential files are excluded, and high-confidence secret formats (AWS, OpenAI,
+GitHub, Slack, Google, Stripe, Voyage keys, PEM private keys) are redacted from
+the output.
+
+Prefer the terminal? The same engine runs without the web app, a database, or
+an LLM:
+
+```bash
+python -m xplorer.context_cli . "Add rate limiting to the /chat/stream endpoint" --budget 16000 --copy
+python -m xplorer.context_cli path/to/repo "Why do users get 'Invalid or expired session'?" --llm
+# options: --intent debug|implement|refactor|review|explain, --pin path[::symbol],
+#          --out DIR (default .xplorer/), --print, --json
+```
+
+Run its tests with `pip install pytest && python -m pytest tests`.
+
+### Gemini round trip: copy a prompt out, paste the answer back in
+
+Gemini's long context makes it a strong "big brain" for edits. code-xplorer
+handles both directions so you never hand-copy code between windows:
+
+1. **Copy for Gemini** (in **Smart Context**). Write the task; `@mentions`
+   pull in exact context:
+
+   | Mention | Attaches |
+   |---|---|
+   | `@path/to/file.py` | that file (exact or unique suffix match), verbatim |
+   | `@folder/` | up to 8 files under the folder |
+   | `@SymbolName` | the function/class/interface body, with its line range |
+   | `@diff` / `@staged` | `git diff HEAD` / `git diff --staged` (local scans) |
+   | `@tree` | the repository file tree |
+
+   Your *Build Context* selections are included too (toggle **Pin my current
+   selections**). The context engineer fills the rest of the budget, expanding
+   from the files you pinned (imports, callers, tests), without repeating them.
+   Pick an **answer format**: surgical SEARCH/REPLACE edits, complete files, an
+   adversarial review with optional fixes, or an architecture plan.
+2. **Paste the prompt into Gemini.** It is structured for long-context models:
+   task preview first, context in the middle, then a strict *output contract*
+   and the task again at the end. Context is labelled with its fidelity (full,
+   snippet, skeleton, diff), so Gemini knows which text it may quote.
+3. **Insert Gemini answer** (header button, or inside Smart Context). Paste the
+   answer and click **Preview edits** to see every change as a diff. Then:
+   - **Apply selected** writes the checked files.
+   - **Undo last apply** restores them; up to 10 applies are kept.
+   - **Download .patch** exports a `git apply`-compatible patch, which also works for GitHub scans.
+   - **Copy repair prompt** asks Gemini to redo only the edits that failed,
+     against the real current file text.
+   - If Gemini ends with `NEED_CONTEXT: @file @Symbol`, one click copies a follow-up
+     prompt with those files attached. An architect-mode `NEXT_TASK:` line loads
+     into Smart Context.
+   - **Add to chat** keeps the answer in the conversation for follow-up questions.
+4. **What's next?** After applying, a card offers three one-click next steps:
+   - **Verify:** copies a review prompt of the edited files and `@diff` for Gemini.
+   - **Keep going:** type the next instruction, and it copies a prompt that builds on the applied change.
+   - **Discuss it here:** posts the diff to chat and selects the changed files as context.
+
+   Paste Gemini's next answer back in the same way to repeat the loop.
+
+**Why it doesn't break your code:**
+
+- **Strict, tolerant parsing.** SEARCH/REPLACE blocks, `FULL FILE` blocks, and
+  unified diffs are all accepted. Common copy-paste damage from chat UIs is
+  repaired, but only when the file text proves it is safe: HTML entities,
+  `[url](url)` link mangling, glued `Diff--- a/x` headers, and trailing whitespace
+  or uniformly shifted indentation.
+- **All-or-nothing per file.** If any edit for a file doesn't match exactly once,
+  nothing is written to that file. Ambiguous matches are rejected instead of guessed.
+- **Never writes garbage.** It rejects placeholder lines such as
+  `# ... existing code ...`, `<redacted-secret>`, an empty SEARCH on an existing
+  file, and file deletion. Pasting the same answer twice is detected as already
+  applied, so inserted lines are not duplicated.
+- **Sandboxed writes.** Paths must stay inside the scanned repo, including through
+  symlinks. Writes to `.git`, `node_modules`, virtualenvs, and credential files
+  are refused. Each file is checked against its preview hash, so a file changed
+  since preview is not applied, then written atomically with its mode and line
+  endings preserved. If a write fails, the earlier files in the batch are rolled back.
+  Apply and undo require a same-origin JSON request, which blocks CSRF.
+- **Secrets stay local.** Credential files are excluded, and known key formats are
+  redacted from the compiled prompt.
+
+Applied files update the session immediately, including the tree, `@mentions`,
+and Smart Context. With MongoDB, they are re-indexed in the background.
+
+<details>
+<summary>HTTP API</summary>
+
+`POST /gemini/compile` takes the following fields. Booleans also accept `"true"` and `"false"`.
+
+| Field | Default | Notes |
+|---|---|---|
+| `sessionId`, `task` | required | `task` supports the `@mentions` above |
+| `budget` | `120000` | clamped to 2,000–1,500,000 tokens |
+| `outputMode` | `cursor_edits` | `cursor_edits` \| `full_files` \| `review` \| `architect` (anything else → 400) |
+| `includeTree`, `autoExpand`, `useIndex` | `true` | `useIndex` only matters with MongoDB |
+| `useLlm` | `false` | LLM planner/gap check for auto-retrieval (slower) |
+| `intent` | `auto` | `implement` \| `debug` \| `refactor` \| `review` \| `explain` |
+| `selected_items`, `selected_summaries`, `custom_snippets` | empty | same shapes as `/chat` |
+| `pinned` | `{}` | `{path: ["__all__" or symbol, ...]}` extra pins for auto-retrieval |
+
+It returns `geminiPrompt`, `approxTokens`, `budgetTokens`, `overBudget`,
+`resolvedMentions`, `pinnedCount`, `autoCount`, `outputMode`,
+`secretsRedacted`, and `engineerMeta`.
+
+The answer endpoints are:
+
+- `POST /gemini/answer/preview` with `{sessionId, answer, task?, outputMode?}`.
+  It returns per-file `status`, `diff`, `baseHash`, edit errors with the closest
+  current text, `patch`, `repairPrompt`, `needContext`, `nextTask`, and `canApply`.
+- `POST /gemini/answer/apply` with `{sessionId, answer, paths, baseHashes}`.
+  It returns `409` if a file changed since preview or a file cannot be applied.
+- `POST /gemini/answer/undo` with `{sessionId}`.
+  It returns `409` if a file was changed after the apply.
+
+```bash
+B=http://127.0.0.1:5001
+SID=$(curl -s -X POST $B/scan -H 'Content-Type: application/json' -d '{"path": "."}' \
+  | python3 -c 'import sys, json; print(json.load(sys.stdin)["sessionId"])')
+until curl -s "$B/scan_status/$SID?includeContent=false" \
+  | python3 -c 'import sys, json; d = json.load(sys.stdin); sys.exit(not (d["changeSummary"] or d["status"] == "error"))'
+do sleep 0.5; done  # files are scanned; vector indexing may still be running, which is fine
+curl -s -X POST $B/gemini/compile -H 'Content-Type: application/json' \
+  -d "{\"sessionId\": \"$SID\", \"task\": \"Explain how @ChatAgent uses @xplorer/db.py\"}" \
+  | python3 -c 'import sys, json; print(json.load(sys.stdin)["geminiPrompt"])' | pbcopy
+```
+
+</details>
+
 ### Auditable pipelines: no more black box
 
 For bigger asks — *"scan this repo and generate a security report"*, *"what
