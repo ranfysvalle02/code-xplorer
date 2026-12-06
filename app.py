@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""code-xplorer: bulletproof local-first code analysis & Cursor-style context compiler for Gemini.
+"""code-xplorer: local-first code analysis & Cursor-style context compiler for Gemini.
 
-Hardened Flask orchestrator wiring together the xplorer package:
-- Thread-safe bounded SessionStore (no memory leaks or eviction races)
+Flask orchestrator wiring together the xplorer package:
+- Bounded session store with locked operations
 - Path traversal protection, symlink validation, and automatic secret redaction
 - Timeout-guarded, non-interactive Git subprocesses (GIT_TERMINAL_PROMPT=0)
 - Cursor-style @mention resolver (@file, @symbol, @diff, @tree) + Gemini XML prompt compiler
@@ -13,7 +13,6 @@ import atexit
 from collections import OrderedDict
 import concurrent.futures
 import fnmatch
-import functools
 import hashlib
 import json
 import logging
@@ -606,6 +605,7 @@ def process_and_index_snippets(
                         failed.append(snip)
                 except Exception as exc:
                     logger.error(f"[{session_id}] Indexing worker raised: {exc}")
+                    failed.append(futures[future])
 
         if failed:
             logger.info(f"[{session_id}] Retrying {len(failed)} failed snippet(s) serially.")
@@ -1509,8 +1509,7 @@ def _edit_guard(rel: str) -> Optional[str]:
 
 
 def _safe_target(root: str, rel: str) -> str:
-    """Absolute path for `rel`, guaranteed to stay inside `root` even through
-    symlinked directories; editing through a symlinked file is refused."""
+    """Check that existing ancestors resolve inside the root and reject symlinked files."""
     target = os.path.join(root, *rel.split("/"))
     probe = target
     while not os.path.lexists(probe):
@@ -1670,8 +1669,7 @@ def gemini_answer_preview():
 @app.route("/gemini/answer/apply", methods=["POST"])
 def gemini_answer_apply():
     """Write the selected files from a previewed answer. Each file is verified
-    against the hash it had at preview time and written atomically; any failure
-    rolls back the files already written in this request."""
+    against its preview hash and written atomically; failures attempt rollback."""
     guard = _require_same_origin_json()
     if guard:
         return guard
@@ -1716,6 +1714,7 @@ def gemini_answer_apply():
                 written.append(f)
         except Exception as exc:
             logger.exception("Gemini apply failed; rolling back")
+            rollback_failed = []
             for w in reversed(written):
                 try:
                     target = _safe_target(root, w.path)
@@ -1725,6 +1724,13 @@ def gemini_answer_apply():
                         _atomic_write(target, w.before)
                 except Exception:
                     logger.exception(f"Rollback failed for {w.path}")
+                    rollback_failed.append(w.path)
+            if rollback_failed:
+                return jsonify({
+                    "error": f"Writing failed ({exc}); rollback failed for: "
+                             f"{', '.join(rollback_failed)}. Check those files and rescan the repository.",
+                    "rollbackFailed": rollback_failed,
+                }), 500
             return jsonify({"error": f"Writing failed ({exc}); {len(written)} file(s) rolled back."}), 500
 
         entry = {
@@ -1772,22 +1778,42 @@ def gemini_answer_undo():
         entry = stack[-1]
         read = _file_reader(session)
         conflicts = []
+        applied_content: Dict[str, str] = {}
         for item in entry["files"]:
             current = read(item["path"])
             if current is None or gb.sha256(current) != item["afterHash"]:
                 conflicts.append(item["path"])
+            else:
+                applied_content[item["path"]] = current
         if conflicts:
             return jsonify({"error": "These files changed after the apply, so undo was refused: "
                                      + ", ".join(conflicts), "conflicts": conflicts}), 409
 
         restored: Dict[str, Optional[str]] = {}
-        for item in entry["files"]:
-            target = _safe_target(root, item["path"])
-            if item["before"] is None:
-                os.remove(target)
-            else:
-                _atomic_write(target, item["before"])
-            restored[item["path"]] = item["before"]
+        try:
+            for item in entry["files"]:
+                target = _safe_target(root, item["path"])
+                if item["before"] is None:
+                    os.remove(target)
+                else:
+                    _atomic_write(target, item["before"])
+                restored[item["path"]] = item["before"]
+        except Exception as exc:
+            logger.exception("Gemini undo failed; restoring applied state")
+            rollback_failed = []
+            for path in reversed(restored):
+                try:
+                    _atomic_write(_safe_target(root, path), applied_content[path])
+                except Exception:
+                    logger.exception(f"Undo rollback failed for {path}")
+                    rollback_failed.append(path)
+            if rollback_failed:
+                return jsonify({
+                    "error": f"Undo failed ({exc}); restoring the applied state failed for: "
+                             f"{', '.join(rollback_failed)}. Check those files and rescan the repository.",
+                    "rollbackFailed": rollback_failed,
+                }), 500
+            return jsonify({"error": f"Undo failed ({exc}); applied files were restored. Try again."}), 500
         sessions.mutate(session_id, lambda s: s["gemini_undo"].pop())
         _refresh_session_files(session_id, restored)
 

@@ -283,6 +283,101 @@ def test_undo_refuses_when_file_changed_after_apply(repo):
     assert (root / "README.md").read_text() == "hand edited\n"
 
 
+def test_apply_reports_incomplete_rollback(repo, app_module, monkeypatch):
+    client, sid, root = repo
+    answer = sr("README.md", "Run it.", "Run it now.") + sr("pkg/new.py", "", "X = 1")
+    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    hashes = {f["path"]: f["baseHash"] for f in preview["files"]}
+    original_write = app_module._atomic_write
+    calls = []
+
+    def failing_write(target, text):
+        calls.append(target)
+        if len(calls) > 1:
+            raise OSError("disk failure")
+        original_write(target, text)
+
+    monkeypatch.setattr(app_module, "_atomic_write", failing_write)
+    res = client.post("/gemini/answer/apply", json={
+        "sessionId": sid, "answer": answer, "paths": ["README.md", "pkg/new.py"],
+        "baseHashes": hashes,
+    })
+    assert res.status_code == 500
+    assert res.get_json()["rollbackFailed"] == ["README.md"]
+    assert "rescan" in res.get_json()["error"].lower()
+    assert (root / "README.md").read_text().endswith("Run it now.\n")
+
+
+def test_undo_failure_restores_applied_state_and_can_be_retried(repo, app_module, monkeypatch):
+    client, sid, root = repo
+    answer = sr("README.md", "Run it.", "Run it now.") + sr("pkg/new.py", "", "X = 1")
+    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    hashes = {f["path"]: f["baseHash"] for f in preview["files"]}
+    applied = client.post("/gemini/answer/apply", json={
+        "sessionId": sid, "answer": answer, "paths": ["pkg/new.py", "README.md"], "baseHashes": hashes,
+    })
+    assert applied.status_code == 200
+    original_write = app_module._atomic_write
+    calls = []
+
+    def fail_once(target, text):
+        calls.append(target)
+        if len(calls) == 1:
+            raise OSError("disk failure")
+        original_write(target, text)
+
+    monkeypatch.setattr(app_module, "_atomic_write", fail_once)
+    failed = client.post("/gemini/answer/undo", json={"sessionId": sid})
+    assert failed.status_code == 500
+    assert (root / "pkg" / "new.py").read_text() == "X = 1\n"
+    assert (root / "README.md").read_text().endswith("Run it now.\n")
+    assert client.post("/gemini/answer/undo", json={"sessionId": sid}).status_code == 200
+    assert not (root / "pkg" / "new.py").exists()
+    assert (root / "README.md").read_text() == FILES["README.md"]
+
+
+def test_undo_reports_incomplete_restoration(repo, app_module, monkeypatch):
+    client, sid, root = repo
+    answer = sr("README.md", "Run it.", "Run it now.") + sr("pkg/new.py", "", "X = 1")
+    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    hashes = {f["path"]: f["baseHash"] for f in preview["files"]}
+    applied = client.post("/gemini/answer/apply", json={
+        "sessionId": sid, "answer": answer, "paths": ["pkg/new.py", "README.md"], "baseHashes": hashes,
+    })
+    assert applied.status_code == 200
+
+    def fail_write(target, text):
+        raise OSError("disk failure")
+
+    monkeypatch.setattr(app_module, "_atomic_write", fail_write)
+    failed = client.post("/gemini/answer/undo", json={"sessionId": sid})
+    assert failed.status_code == 500
+    assert failed.get_json()["rollbackFailed"] == ["pkg/new.py"]
+    assert "rescan" in failed.get_json()["error"].lower()
+    assert not (root / "pkg" / "new.py").exists()
+
+
+def test_raised_index_worker_is_retried_and_not_marked_clean(repo, app_module, monkeypatch):
+    from types import SimpleNamespace
+
+    _, sid, _ = repo
+    em = SimpleNamespace(provider="other", label="test", id="test")
+    monkeypatch.setattr(app_module, "code_collection", object())
+    monkeypatch.setattr(app_module.registry, "active_embedding", lambda: em)
+    monkeypatch.setattr(app_module.registry, "embedding_available", lambda _: True)
+    monkeypatch.setattr(app_module, "ensure_active_vector_index", lambda _: None)
+    monkeypatch.setattr(app_module, "_collect_snippets", lambda *args: [{"item_name": "test"}])
+
+    def fail_worker(_):
+        raise RuntimeError("unexpected worker failure")
+
+    monkeypatch.setattr(app_module, "_index_one_snippet", fail_worker)
+    assert not app_module.process_and_index_snippets({"a.py": {}}, sid, "test")
+    status = app_module.sessions.get(sid)["indexing_status"]
+    assert status["running"] is False
+    assert "Error during indexing" in status["message"]
+
+
 def test_symlinked_directory_cannot_escape_the_repo(repo, tmp_path_factory):
     client, sid, root = repo
     outside = tmp_path_factory.mktemp("outside")
