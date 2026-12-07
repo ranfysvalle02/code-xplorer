@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .env
+/scout-1.md
+/thoughts.md
 venv/
 env/
 .idea/

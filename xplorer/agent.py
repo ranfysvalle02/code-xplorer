@@ -77,10 +77,35 @@ def _hit_block(h):
 
 
 class ChatAgent:
-    def __init__(self, registry, coll, config):
+    def __init__(self, registry, coll, config, scout=None):
         self.registry = registry
         self.coll = coll
         self.config = config
+        # Optional scout_bridge.SessionScout: one agentic explore call replaces the
+        # retrieve -> grade -> expand -> sufficiency loop; that loop stays the fallback.
+        self.scout = scout
+
+    # ----------------------------------------------------------------- scout
+    def _scout_retrieve(self, question, plan):
+        """Generator of trace events; the last event's detail carries `hits` (possibly [])."""
+        from .scout_bridge import build_brief, call_with_heartbeat
+
+        brief = build_brief(question, plan.rewritten_query, plan.sub_queries)
+        yield {"type": "step", "stage": "scout", "detail": {"status": "searching", "brief": brief[:400]}}
+        for kind, value in call_with_heartbeat(lambda: self.scout.explore(brief)):
+            if kind == "tick":
+                yield {"type": "step", "stage": "scout", "detail": {"status": "waiting", "seconds": value}}
+            elif kind == "error":
+                logger.warning(f"Scout explore failed; falling back to hybrid search: {value}")
+                yield {"type": "step", "stage": "scout", "detail": {
+                    "status": "failed", "error": str(value)[:300], "fallback": "hybrid search", "hits": []}}
+            else:
+                hits = self.scout.chat_hits(value)
+                yield {"type": "step", "stage": "scout", "detail": {
+                    "status": "done", "summary": value.summary[:300], "gaps": value.gaps[:5],
+                    "budget_exhausted": value.budget_exhausted, "seconds": round(value.wall_ms / 1000, 1),
+                    "ranges": [f"{h['file_path']}:{h['item_name'][1:]}" for h in hits][:12],
+                    "verified": sum(1 for r in value.hits if r.verified), "hits": hits}}
 
     # -------------------------------------------------------------- retrieval
     def _search(self, codebase_id, query, em, limit=8):
@@ -234,12 +259,21 @@ class ChatAgent:
         }}
         simple = plan.classification == "simple"
 
-        # 2. Retrieve (+ optional expand / sufficiency loop)
+        # 2. Retrieve: scout first when available, else (or on failure) the hybrid loop
         hits = []
-        keys = set()
+        retriever = "hybrid"
+        if self.scout is not None:
+            for event in self._scout_retrieve(question, plan):
+                detail = event["detail"]
+                if detail.get("status") in ("done", "failed"):
+                    hits = detail.pop("hits", [])
+                yield event
+            if hits:
+                retriever = "scout"
+        keys = {_hit_key(h) for h in hits}
         queries = list(dict.fromkeys([plan.rewritten_query] + plan.sub_queries))
         iterations = 0
-        while True:
+        while retriever == "hybrid":
             iterations += 1
             new_count = 0
             for q in queries:
@@ -284,7 +318,7 @@ class ChatAgent:
             yield {"type": "answer",
                    "answer": "I couldn't find anything relevant in the indexed codebase to answer that. "
                              "Try scanning the repository, or select specific files/snippets as context.",
-                   "trace": {"hits": []}}
+                   "trace": {"hits": [], "retriever": retriever}}
             return
 
         draft_messages = [
@@ -323,6 +357,7 @@ class ChatAgent:
         yield {"type": "answer", "answer": answer, "trace": {
             "hits": [_hit_key(h) for h in hits],
             "classification": plan.classification,
+            "retriever": retriever,
         }}
 
     def answer(self, codebase_id, question, history=None, preselected=None):

@@ -53,6 +53,20 @@ Set `VOYAGE_API_KEY` in `.env` to unlock Voyage's specialized code embeddings
 picker alongside the local models. Azure OpenAI can also be used as a chat
 provider by setting the `AZURE_OPENAI_*` variables; otherwise it stays off.
 
+### Optional upgrade: Wayfinder scout (agentic search)
+
+Set `SCOUT_KEY`, `SCOUT_GATEWAY_URL` and `VS` (the `scout/` folder of your scout
+clone) in `.env`. When you scan a **public** git checkout or public GitHub URL,
+code-xplorer checks the repository is public, triggers the model warm-up, and
+runs `scout sync`. The header **Scout** pill shows the state and switches scout
+on or off.
+
+Once scout is ready, chat answers from one agentic `explore` call instead of its
+retrieve/grade/expand loop, and falls back to that loop on any scout error.
+Search uses scout's semantic index, and Smart Context or export can seed
+auto-retrieval with scout's ranges. Chat works even without MongoDB. Private
+repositories are refused unless `SCOUT_REPO_POLICY=any`.
+
 ### How the chat agent avoids one-shot failures
 
 Questions don't go straight to a single prompt. The agent runs a multi-step loop
@@ -61,6 +75,9 @@ question), **retrieve** (hybrid search per sub-query), **grade** (rerank / filte
 hits), **expand** (pull referenced entities), a **sufficiency** check that can
 loop for more context, then **draft**, and finally **verify** citations and
 grounding (revising once if something isn't supported by the retrieved code).
+With scout ready, a single agentic `explore` call (with a long brief built from
+the question, its rewrite and sub-queries) replaces retrieve → grade → expand →
+sufficiency; the loop remains the fallback.
 
 ### Context engineer: the perfect `PROMPT.txt`, every time
 
@@ -127,12 +144,13 @@ python -m xplorer.context_cli path/to/repo "Why do users get 'Invalid or expired
 
 Run its tests with `pip install pytest && python -m pytest tests`.
 
-### Gemini round trip: copy a prompt out, paste the answer back in
+### Export → any model → import: the round trip
 
-Gemini's long context makes it a strong "big brain" for edits. code-xplorer
-handles both directions so you never hand-copy code between windows:
+Use any model as a "big brain" for edits: Gemini's long context, Claude, ChatGPT,
+a local model, or another agent. code-xplorer handles both directions, so you
+never hand-copy code between windows.
 
-1. **Copy for Gemini** (in **Smart Context**). Write the task; `@mentions`
+1. **Export prompt** (in **Smart Context**). Write the task; `@mentions`
    pull in exact context:
 
    | Mention | Attaches |
@@ -146,43 +164,81 @@ handles both directions so you never hand-copy code between windows:
    Your *Build Context* selections are included too (toggle **Pin my current
    selections**). The context engineer fills the rest of the budget, expanding
    from the files you pinned (imports, callers, tests), without repeating them.
-   Pick an **answer format**: surgical SEARCH/REPLACE edits, complete files, an
-   adversarial review with optional fixes, or an architecture plan.
-2. **Paste the prompt into Gemini.** It is structured for long-context models:
-   task preview first, context in the middle, then a strict *output contract*
-   and the task again at the end. Context is labelled with its fidelity (full,
-   snippet, skeleton, diff), so Gemini knows which text it may quote.
-3. **Insert Gemini answer** (header button, or inside Smart Context). Paste the
-   answer and click **Preview edits** to see every change as a diff. Then:
+   With [scout](#optional-upgrade-wayfinder-scout-agentic-search) ready, tick
+   **Scout agentic search** to seed auto-retrieval with Wayfinder's ranges.
+   Then pick a **response format** (see below).
+2. **Paste the prompt into your model.** It is structured for long-context
+   models: task preview first, context in the middle, then a strict *response
+   contract* and the task again at the end. Context is labelled with its
+   fidelity (full, snippet, skeleton, diff), so the model knows which text it
+   may quote, and with a `sha` version tag per file.
+3. **Import answer** (header button, or inside Smart Context). Paste the answer
+   and click **Preview edits** to see every change as a diff. Then:
    - **Apply selected** writes the checked files.
    - **Undo last apply** restores them; up to 10 applies are kept.
    - **Download .patch** exports a `git apply`-compatible patch, which also works for GitHub scans.
-   - **Copy repair prompt** asks Gemini to redo only the edits that failed,
-     against the real current file text.
-   - If Gemini ends with `NEED_CONTEXT: @file @Symbol`, one click copies a follow-up
-     prompt with those files attached. An architect-mode `NEXT_TASK:` line loads
-     into Smart Context.
+   - **changes.json** downloads the verified edits as a minimal, portable
+     `xplorer.changes/1` document, whatever format the answer used.
+   - **Copy repair prompt** asks the model to redo only the edits that failed,
+     against the real current file text, in the same format it used.
+   - If the model asks for more context (`need_context` in JSON, or a
+     `NEED_CONTEXT: @file @Symbol` line), one click copies a follow-up prompt
+     with those files attached. A plan's `next_task` loads into Smart Context.
    - **Add to chat** keeps the answer in the conversation for follow-up questions.
 4. **What's next?** After applying, a card offers three one-click next steps:
-   - **Verify:** copies a review prompt of the edited files and `@diff` for Gemini.
+   - **Verify:** copies a review prompt of the edited files and `@diff`. A
+     second model works well as the reviewer.
    - **Keep going:** type the next instruction, and it copies a prompt that builds on the applied change.
    - **Discuss it here:** posts the diff to chat and selects the changed files as context.
 
-   Paste Gemini's next answer back in the same way to repeat the loop.
+#### `xplorer.changes/1`: small structured changes as JSON (the default)
+
+The default response format is one JSON object. JSON is the one format every
+model emits reliably and every structured-output API can enforce. Each change is
+a small, named operation, so the model never has to reproduce a file:
+
+| `op` | Fields | Does |
+|---|---|---|
+| `replace` | `find`, `replace`, `line?` | Replace the exact current lines (unique, or nearest to the `line` hint) |
+| `insert` | `content`, `anchor` *or* `symbol`, `position` | Add lines before/after existing line(s) or a whole function/class, without repeating them |
+| `replace_symbol` | `symbol`, `content` | Replace a function, method, class, struct or Markdown section **by name** (`Class.method`, Go `Type.Method`, `Parent > Child` for headings), attributes and decorators included. Nothing is copied verbatim, and it re-indents automatically. The doc comment above is replaced only when the new content starts with one. Works in Python, JS/TS, Java, Kotlin, Scala, Groovy, C, C++, C#, Go, Rust, Swift, PHP, Dart, Ruby, Elixir, Lua, Julia and Markdown, using a dependency-free locator ([xplorer/symbols.py](xplorer/symbols.py)) that ignores braces and keywords inside strings and comments. |
+| `create` / `rewrite` | `content` | New file / full rewrite of a small file |
+| `delete` / `rename` | — / `to` | Remove a file / move it (both halves are applied together and undone together) |
+
+Every change may carry `why` and `base`, the file's `sha` from the prompt. When
+`base` doesn't match the file on disk, the preview warns that the file changed
+since export, while still matching against the current text. Around the
+changes: `summary`, `plan[]`, `findings[]` (severity, path, line, quote, issue,
+fix; rendered as review cards), `need_context[]`, and `next_task`.
+
+The same contract is served as a flat JSON Schema at `GET /changes/schema`, so
+API callers can turn on structured output (Gemini `responseSchema`, OpenAI
+`response_format`, Ollama `format`). Three JSON modes are available:
+**changes**, **review** (findings + fixes) and **plan** (findings, steps,
+next task). The legacy text formats (SEARCH/REPLACE, complete files, review,
+architect) are still offered, and **import auto-detects** all of them, plus
+unified diffs.
+
+JSON is extracted tolerantly: from a ```` ```json ```` fence or the middle of
+prose, with trailing commas, `//` comments and raw newlines inside strings
+repaired. It then runs through the **same verified engine** as text blocks.
 
 **Why it doesn't break your code:**
 
-- **Strict, tolerant parsing.** SEARCH/REPLACE blocks, `FULL FILE` blocks, and
-  unified diffs are all accepted. Common copy-paste damage from chat UIs is
-  repaired, but only when the file text proves it is safe: HTML entities,
+- **Strict, tolerant parsing.** JSON changes, SEARCH/REPLACE blocks, `FULL FILE`
+  blocks, and unified diffs are all accepted. Common copy-paste damage from chat
+  UIs is repaired, but only when the file text proves it is safe: HTML entities,
   `[url](url)` link mangling, glued `Diff--- a/x` headers, and trailing whitespace
   or uniformly shifted indentation.
 - **All-or-nothing per file.** If any edit for a file doesn't match exactly once,
-  nothing is written to that file. Ambiguous matches are rejected instead of guessed.
+  nothing is written to that file. Ambiguous matches are rejected instead of
+  guessed, unless a JSON `line` hint picks the occurrence.
 - **Never writes garbage.** It rejects placeholder lines such as
-  `# ... existing code ...`, `<redacted-secret>`, an empty SEARCH on an existing
-  file, and file deletion. Pasting the same answer twice is detected as already
-  applied, so inserted lines are not duplicated.
+  `# ... existing code ...`, `<redacted-secret>`, and an empty SEARCH on an
+  existing file. Text blocks can't delete files; only an explicit JSON `delete`
+  or `rename` can. Pasting the same answer twice is detected as already applied,
+  so inserted lines are not duplicated. Dropping a decorator in `replace_symbol`
+  is flagged.
 - **Sandboxed writes.** Paths must stay inside the scanned repo, including through
   symlinks. Writes to `.git`, `node_modules`, virtualenvs, and credential files
   are refused. Each file is checked against its preview hash, so a file changed
@@ -193,37 +249,46 @@ handles both directions so you never hand-copy code between windows:
   redacted from the compiled prompt.
 
 Applied files update the session immediately, including the tree, `@mentions`,
-and Smart Context. With MongoDB, they are re-indexed in the background.
+and Smart Context. With MongoDB, they are re-indexed in the background; with
+scout, its index re-syncs in the background.
 
 <details>
 <summary>HTTP API</summary>
 
-`POST /gemini/compile` takes the following fields. Booleans also accept `"true"` and `"false"`.
+`POST /export/compile` takes the following fields. Booleans also accept `"true"` and `"false"`.
 
 | Field | Default | Notes |
 |---|---|---|
 | `sessionId`, `task` | required | `task` supports the `@mentions` above |
 | `budget` | `120000` | clamped to 2,000–1,500,000 tokens |
-| `outputMode` | `cursor_edits` | `cursor_edits` \| `full_files` \| `review` \| `architect` (anything else → 400) |
+| `outputMode` | `json_changes` | `json_changes` \| `json_review` \| `json_plan` \| `cursor_edits` \| `full_files` \| `review` \| `architect` (anything else → 400) |
 | `includeTree`, `autoExpand`, `useIndex` | `true` | `useIndex` only matters with MongoDB |
+| `useScout` | `false` | seed auto-retrieval with scout (adds ~1-3 min) |
 | `useLlm` | `false` | LLM planner/gap check for auto-retrieval (slower) |
 | `intent` | `auto` | `implement` \| `debug` \| `refactor` \| `review` \| `explain` |
 | `selected_items`, `selected_summaries`, `custom_snippets` | empty | same shapes as `/chat` |
 | `pinned` | `{}` | `{path: ["__all__" or symbol, ...]}` extra pins for auto-retrieval |
 
-It returns `geminiPrompt`, `approxTokens`, `budgetTokens`, `overBudget`,
-`resolvedMentions`, `pinnedCount`, `autoCount`, `outputMode`,
-`secretsRedacted`, and `engineerMeta`.
+It returns `prompt`, `responseFormat` (`json` or `text`), `approxTokens`,
+`budgetTokens`, `overBudget`, `resolvedMentions`, `pinnedCount`, `autoCount`,
+`outputMode`, `secretsRedacted`, and `engineerMeta`.
 
-The answer endpoints are:
+The import endpoints are:
 
-- `POST /gemini/answer/preview` with `{sessionId, answer, task?, outputMode?}`.
-  It returns per-file `status`, `diff`, `baseHash`, edit errors with the closest
-  current text, `patch`, `repairPrompt`, `needContext`, `nextTask`, and `canApply`.
-- `POST /gemini/answer/apply` with `{sessionId, answer, paths, baseHashes}`.
-  It returns `409` if a file changed since preview or a file cannot be applied.
-- `POST /gemini/answer/undo` with `{sessionId}`.
+- `POST /import/preview` with `{sessionId, answer, task?, outputMode?}`.
+  It returns `format`, `summary`, `plan`, `findings`, per-file `status`, `diff`,
+  `baseHash`, `deleted`/`renamedFrom`/`renamedTo`, and edit errors with the
+  closest current text. It also returns `patch`, `changeset` (canonical
+  `xplorer.changes/1`), `repairPrompt`, `needContext`, `nextTask`, and `canApply`.
+- `POST /import/apply` with `{sessionId, answer, paths, baseHashes}`.
+  It returns `409` if a file changed since preview or a file cannot be applied,
+  and `400` if only half of a rename is selected.
+- `POST /import/undo` with `{sessionId}`.
   It returns `409` if a file was changed after the apply.
+- `GET /changes/schema` returns the JSON Schema and every mode's contract text.
+
+The old `/gemini/compile`, `/gemini/answer/*` and `/gemini/autocomplete` paths
+remain as aliases, and the response still includes `geminiPrompt`.
 
 ```bash
 B=http://127.0.0.1:5001
@@ -232,9 +297,9 @@ SID=$(curl -s -X POST $B/scan -H 'Content-Type: application/json' -d '{"path": "
 until curl -s "$B/scan_status/$SID?includeContent=false" \
   | python3 -c 'import sys, json; d = json.load(sys.stdin); sys.exit(not (d["changeSummary"] or d["status"] == "error"))'
 do sleep 0.5; done  # files are scanned; vector indexing may still be running, which is fine
-curl -s -X POST $B/gemini/compile -H 'Content-Type: application/json' \
+curl -s -X POST $B/export/compile -H 'Content-Type: application/json' \
   -d "{\"sessionId\": \"$SID\", \"task\": \"Explain how @ChatAgent uses @xplorer/db.py\"}" \
-  | python3 -c 'import sys, json; print(json.load(sys.stdin)["geminiPrompt"])' | pbcopy
+  | python3 -c 'import sys, json; print(json.load(sys.stdin)["prompt"])' | pbcopy
 ```
 
 </details>

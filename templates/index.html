@@ -449,13 +449,22 @@
           <span class="hidden sm:inline">Smart Context</span>
         </button>
         <button
+          id="scout-btn"
+          title="Wayfinder scout"
+          class="hidden flex items-center space-x-2 px-3 py-2 text-sm font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 transition-colors"
+        >
+          <span id="scout-dot" class="inline-block w-2 h-2 rounded-full bg-gray-500"></span>
+          <i class="fa-solid fa-compass" style="color: #00ed64"></i>
+          <span id="scout-label" class="hidden sm:inline">Scout</span>
+        </button>
+        <button
           id="gemini-answer-btn"
-          title="Insert a Gemini answer: preview its edits as diffs, apply, undo"
+          title="Import any model's answer (JSON changes, SEARCH/REPLACE, diffs): preview as diffs, apply, undo"
           class="flex items-center space-x-2 px-3 py-2 text-sm font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           disabled
         >
           <i class="fa-solid fa-right-to-bracket" style="color: #00ed64"></i>
-          <span class="hidden sm:inline">Gemini answer</span>
+          <span class="hidden sm:inline">Import answer</span>
         </button>
         <button
           id="pipelines-btn"
@@ -1277,21 +1286,28 @@
                   <option value="32000">32k</option>
                   <option value="64000">64k — deep</option>
                   <option value="128000">128k — everything relevant</option>
-                  <option value="256000">256k — Gemini long context</option>
-                  <option value="512000">512k — Gemini long context</option>
+                  <option value="256000">256k — long-context models</option>
+                  <option value="512000">512k — long-context models</option>
                 </select>
               </div>
             </div>
             <div>
-              <label class="block text-xs font-semibold mb-1 text-gray-300">Gemini answer format</label>
+              <label class="block text-xs font-semibold mb-1 text-gray-300">Response format <span class="text-gray-500 font-normal">(works with any model)</span></label>
               <select
                 id="ctx-output-mode"
                 class="w-full p-2 rounded-md bg-gray-800 border mongodb-border text-sm"
               >
-                <option value="cursor_edits" selected>Surgical edits — SEARCH/REPLACE (applyable)</option>
-                <option value="full_files">Complete files (applyable)</option>
-                <option value="review">Adversarial review + optional fixes (applyable)</option>
-                <option value="architect">Architecture &amp; plan — no edits</option>
+                <optgroup label="JSON — xplorer.changes/1 (recommended)">
+                  <option value="json_changes" selected>Structured changes (applyable)</option>
+                  <option value="json_review">Adversarial review: findings + fixes (applyable)</option>
+                  <option value="json_plan">Architecture &amp; plan: findings, steps, next task</option>
+                </optgroup>
+                <optgroup label="Text blocks">
+                  <option value="cursor_edits">Surgical edits — SEARCH/REPLACE (applyable)</option>
+                  <option value="full_files">Complete files (applyable)</option>
+                  <option value="review">Adversarial review + optional fixes (applyable)</option>
+                  <option value="architect">Architecture &amp; plan — no edits</option>
+                </optgroup>
               </select>
             </div>
             <div class="space-y-1 text-sm">
@@ -1307,6 +1323,10 @@
                 <input id="ctx-use-pins" type="checkbox" checked class="h-4 w-4 rounded text-green-500 bg-gray-700 border-gray-600" />
                 <span>Pin my current selections</span>
               </label>
+              <label id="ctx-scout-row" class="hidden flex items-center space-x-2" title="Wayfinder agentic search (model + grep + hybrid index); slower, finds files lexical search misses">
+                <input id="ctx-use-scout" type="checkbox" class="h-4 w-4 rounded text-green-500 bg-gray-700 border-gray-600" />
+                <span>Scout agentic search <span class="text-gray-500 text-xs">(Wayfinder, ~1-3 min)</span></span>
+              </label>
             </div>
             <button
               id="ctx-run-btn"
@@ -1317,16 +1337,16 @@
             <button
               id="ctx-copy-gemini"
               class="w-full px-4 py-2 font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 active:scale-95 text-sm disabled:opacity-50"
-              title="Compile @mentions + your selections + auto-retrieved context into one prompt and copy it"
+              title="Compile @mentions + your selections + auto-retrieved context into one prompt for any model (Gemini, Claude, ChatGPT, local) and copy it"
             >
-              <i class="fa-brands fa-google mr-2"></i>Copy for Gemini
+              <i class="fa-solid fa-file-export mr-2"></i>Export prompt
             </button>
             <button
               id="ctx-open-gemini-answer"
               class="w-full px-4 py-2 font-semibold rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 active:scale-95 text-sm"
-              title="Paste Gemini's answer back: preview diffs, apply, undo"
+              title="Paste the model's answer back: preview diffs, apply, undo"
             >
-              <i class="fa-solid fa-right-to-bracket mr-2"></i>Insert Gemini answer
+              <i class="fa-solid fa-right-to-bracket mr-2"></i>Import answer
             </button>
             <div>
               <h3 class="text-sm font-semibold mb-2">Trace</h3>
@@ -1369,7 +1389,7 @@
       </div>
     </div>
 
-    <!-- Gemini answer modal -->
+    <!-- Import answer modal -->
     <div
       id="gem-modal"
       class="hidden fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4"
@@ -1379,8 +1399,8 @@
       >
         <div class="flex justify-between items-center p-4 border-b mongodb-border">
           <h2 class="text-lg font-semibold">
-            <i class="fa-solid fa-right-to-bracket mr-2" style="color: #00ed64"></i>Insert
-            Gemini answer
+            <i class="fa-solid fa-right-to-bracket mr-2" style="color: #00ed64"></i>Import
+            an answer
           </h2>
           <div class="flex items-center space-x-3">
             <span class="text-xs text-gray-400 hidden md:inline"
@@ -1396,17 +1416,17 @@
           <div
             class="w-full md:w-2/5 flex-shrink-0 border-b md:border-b-0 md:border-r mongodb-border p-4 flex flex-col space-y-3 md:overflow-y-auto"
           >
-            <label for="gem-answer" class="block text-sm font-semibold">Gemini's answer</label>
+            <label for="gem-answer" class="block text-sm font-semibold">The model's answer</label>
             <textarea
               id="gem-answer"
               spellcheck="false"
-              placeholder="Paste Gemini's full answer here (SEARCH/REPLACE blocks, FULL FILE blocks or unified diffs)."
+              placeholder="Paste the full answer from any model: xplorer.changes/1 JSON, SEARCH/REPLACE blocks, FULL FILE blocks or unified diffs."
               class="flex-1 min-h-[40vh] w-full p-2 rounded-md bg-gray-800 border mongodb-border text-xs font-mono focus:outline-none focus:ring-2 focus:ring-green-500"
             ></textarea>
             <p class="text-xs text-gray-500">
-              Tip: use Gemini's copy button under the answer — it keeps code fences intact.
-              Copy artifacts (HTML entities, <code>[url](url)</code> links, glued headers)
-              are repaired automatically.
+              Tip: use the chat's copy button under the answer — it keeps code fences intact.
+              Copy artifacts (HTML entities, <code>[url](url)</code> links, glued headers,
+              JSON trailing commas, prose around the JSON) are repaired automatically.
             </p>
             <div class="grid grid-cols-2 gap-2">
               <button id="gem-preview-btn" class="px-4 py-2 font-semibold rounded-md mongodb-green-bg mongodb-green-bg-hover active:scale-95 text-sm disabled:opacity-50">
@@ -1432,7 +1452,10 @@
               <button id="gem-patch-btn" disabled class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 disabled:opacity-50" title="git apply-compatible patch of every edit that matched">
                 <i class="fa-solid fa-download mr-1"></i>Download .patch
               </button>
-              <button id="gem-repair-btn" disabled class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 disabled:opacity-50" title="Copy a prompt that asks Gemini to redo only the failed edits, against the real file text">
+              <button id="gem-json-btn" disabled class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 disabled:opacity-50" title="The verified edits as a minimal, portable xplorer.changes/1 JSON document (whatever format the answer used)">
+                <i class="fa-solid fa-code mr-1"></i>changes.json
+              </button>
+              <button id="gem-repair-btn" disabled class="px-3 py-1.5 text-xs rounded-md mongodb-dark-bg border mongodb-border hover:bg-gray-700 disabled:opacity-50" title="Copy a prompt that asks the model to redo only the failed edits, against the real file text">
                 <i class="fa-solid fa-wrench mr-1"></i>Copy repair prompt
               </button>
             </div>
@@ -1776,6 +1799,10 @@
           if (scanStatusInterval) clearInterval(scanStatusInterval);
           if (proTipInterval) clearInterval(proTipInterval);
           currentSessionId = null;
+          if (typeof scoutPollTimer !== "undefined") {
+            clearTimeout(scoutPollTimer);
+            renderScout({ state: "off", reason: null, error: null });
+          }
           searchResultsStore = {};
           customContextSnippets = [];
           fullSearchResults = [];
@@ -2527,6 +2554,7 @@
         }
 
         const STAGE_LABELS = {
+          scout: "Searched with scout (Wayfinder)",
           plan: "Planned the approach",
           retrieve: "Searched the codebase",
           grade: "Graded relevant snippets",
@@ -2545,6 +2573,13 @@
               } sub-quer${
                 (detail.sub_queries || []).length === 1 ? "y" : "ies"
               }`;
+            if (stage === "scout") {
+              if (detail.status === "done")
+                return `${(detail.ranges || []).length} ranges, ${detail.verified || 0} verified, ${detail.seconds}s` +
+                  (detail.budget_exhausted ? ", partial (model still warming up)" : "");
+              if (detail.status === "failed") return `failed: ${detail.error} → hybrid search`;
+              return "started";
+            }
             if (stage === "retrieve")
               return `${detail.new_hits} new (${detail.total_hits} total)`;
             if (stage === "grade")
@@ -2628,6 +2663,7 @@
                 selected_summaries: selectedSummaries,
                 custom_snippets: customSnippetsForPayload,
                 history: historyForPrompt,
+                useScout: scoutActive(),
               }),
             });
             if (!response.ok) {
@@ -2653,6 +2689,14 @@
                 const line = chunk.trim();
                 if (!line.startsWith("data:")) continue;
                 const ev = JSON.parse(line.slice(5).trim());
+                if (ev.type === "step" && ev.stage === "scout" && ev.detail?.status === "waiting") {
+                  liveStage.textContent = `Scout is searching... ${ev.detail.seconds}s (the first search after idle can take 3-5 min)`;
+                  continue;
+                }
+                if (ev.type === "step" && ev.stage === "scout" && ev.detail?.status === "searching") {
+                  liveStage.textContent = "Scout is searching...";
+                  continue;
+                }
                 if (ev.type === "step") {
                   steps.push(ev);
                   const label = STAGE_LABELS[ev.stage] || ev.stage;
@@ -2923,6 +2967,7 @@
               body: JSON.stringify({
                 query: query,
                 sessionId: currentSessionId,
+                ...(scoutActive() ? { engine: "scout" } : {}),
               }),
             });
             const results = await response.json();
@@ -3080,6 +3125,7 @@
             ui.statusText.textContent = data.displayName
               ? `${data.displayName}: ${data.message}`
               : data.message;
+            if (data.scout) renderScout(data.scout);
             if (data.status === "error") {
               throw new Error(data.error);
             }
@@ -3109,6 +3155,7 @@
             // ▲▲▲ CHANGE END ▲▲▲
             
                 filesProcessed = true;
+                pollScout();
                 document.getElementById("smart-context-btn").disabled = false;
                 document.getElementById("gemini-answer-btn").disabled = false;
                 setScanningState(false);
@@ -3748,6 +3795,70 @@
           ui.embeddingNote.textContent = note;
         }
 
+        // --- Scout (Wayfinder): status pill + on/off toggle -------------------
+        let scoutState = { configured: false, state: "off" };
+        let scoutPollTimer = null;
+        const scoutUI = {
+          btn: document.getElementById("scout-btn"),
+          dot: document.getElementById("scout-dot"),
+          label: document.getElementById("scout-label"),
+        };
+        const SCOUT_DOT = {
+          ready: "bg-green-500", syncing: "bg-yellow-500 animate-pulse", checking: "bg-yellow-500 animate-pulse",
+          blocked: "bg-gray-500", error: "bg-red-500", off: "bg-gray-500",
+        };
+        function scoutWanted() {
+          return localStorage.getItem("xplorer.useScout") !== "0";
+        }
+        function scoutActive() {
+          return scoutState.state === "ready" && scoutWanted();
+        }
+        function renderScout(st) {
+          if (st) scoutState = { ...scoutState, ...st };
+          if (!scoutState.configured) {
+            scoutUI.btn.classList.add("hidden");
+            ctxUI.scoutRow.classList.add("hidden");
+            return;
+          }
+          scoutUI.btn.classList.remove("hidden");
+          const ready = scoutState.state === "ready";
+          scoutUI.dot.className = `inline-block w-2 h-2 rounded-full ${ready && !scoutWanted() ? "bg-gray-500" : SCOUT_DOT[scoutState.state] || "bg-gray-500"}`;
+          scoutUI.label.textContent = ready ? `Scout ${scoutWanted() ? "on" : "off"}` : {
+            off: "Scout", checking: "Scout: checking", syncing: "Scout: indexing", blocked: "Scout: n/a", error: "Scout: error",
+          }[scoutState.state] || "Scout";
+          const why = scoutState.error || scoutState.reason || "";
+          scoutUI.btn.title = ready
+            ? `Wayfinder scout is ready (${Math.round((scoutState.coverage || 0) * 100)}% indexed). Chat and search use it while on. Click to turn it ${scoutWanted() ? "off" : "on"}.`
+            : scoutState.state === "error" ? `Scout failed: ${why}. Click to retry.`
+            : scoutState.state === "off" ? "Scan a public git repository to use Wayfinder scout."
+            : `Scout ${scoutState.state}${why ? ": " + why : ""}`;
+          ctxUI.scoutRow.classList.toggle("hidden", !ready);
+        }
+        async function pollScout() {
+          if (!currentSessionId) return;
+          try {
+            const r = await fetch(`/scout/status?sessionId=${encodeURIComponent(currentSessionId)}`);
+            renderScout(await r.json());
+          } catch (e) {}
+          clearTimeout(scoutPollTimer);
+          if (["checking", "syncing"].includes(scoutState.state)) scoutPollTimer = setTimeout(pollScout, 4000);
+        }
+        scoutUI.btn.addEventListener("click", async () => {
+          if (scoutState.state === "ready") {
+            localStorage.setItem("xplorer.useScout", scoutWanted() ? "0" : "1");
+            renderScout();
+          } else if (scoutState.state === "error" && currentSessionId) {
+            await fetch("/scout/sync", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId: currentSessionId }),
+            });
+            pollScout();
+          } else {
+            ui.statusText.textContent = scoutUI.btn.title;
+          }
+        });
+
         async function fetchHealth() {
           try {
             const res = await fetch("/health");
@@ -3789,7 +3900,13 @@
                 ? "key valid"
                 : "key invalid"
               : "not configured (optional)"
+          }</span></div>
+            <div class="flex items-center space-x-2">${dot(true)}<span>Scout (Wayfinder) ${
+            h.scout?.configured
+              ? `configured — ${h.scout.repoPolicy === "any" ? "any repository" : "public GitHub repositories only"}`
+              : `off (optional) — ${escapeHtml(h.scout?.reason || "")}`
           }</span></div>`;
+          renderScout({ configured: !!h.scout?.configured });
 
           // Top banner only when something needs attention.
           const problems = [];
@@ -4678,6 +4795,8 @@
           useLlm: document.getElementById("ctx-use-llm"),
           useIndex: document.getElementById("ctx-use-index"),
           usePins: document.getElementById("ctx-use-pins"),
+          useScout: document.getElementById("ctx-use-scout"),
+          scoutRow: document.getElementById("ctx-scout-row"),
           runBtn: document.getElementById("ctx-run-btn"),
           copyGemini: document.getElementById("ctx-copy-gemini"),
           openGeminiAnswer: document.getElementById("ctx-open-gemini-answer"),
@@ -4699,6 +4818,7 @@
           dropped: { label: "DROPPED", cls: "bg-gray-800 text-gray-500" },
         };
         const CTX_STAGE_LABELS = {
+          scout: "Scout (Wayfinder)",
           analyze: "Indexed repo",
           plan: "Planned",
           retrieve: "Retrieved",
@@ -4730,12 +4850,18 @@
               return `intent <b>${escapeHtml(d.intent)}</b> (${escapeHtml(d.planner)}) · ${escapeHtml(
                 (d.keywords || []).slice(0, 8).join(", ")
               )}`;
+            case "scout":
+              if (d.status === "done")
+                return `${(d.ranges || []).length} ranges (${d.verified || 0} verified, ${d.seconds}s${d.budget_exhausted ? ", partial" : ""}) · ` +
+                  escapeHtml((d.ranges || []).slice(0, 5).join(" · "));
+              if (d.status === "failed") return `<span class="text-yellow-400">unavailable: ${escapeHtml(d.error || "")}</span>`;
+              return "searching...";
             case "retrieve":
               return (
                 (d.top || [])
                   .slice(0, 5)
                   .map((t) => `${escapeHtml(t.path)} <span class="text-gray-500">${t.score}</span>`)
-                  .join(" · ") + (d.semantic ? " · <i>+semantic</i>" : "")
+                  .join(" · ") + (d.semantic ? " · <i>+semantic</i>" : "") + (d.scout ? " · <i>+scout</i>" : "")
               );
             case "expand":
               return `${d.candidates} candidates` + ((d.added || []).length
@@ -4840,6 +4966,7 @@
                 budget: parseInt(ctxUI.budget.value, 10),
                 useLlm: ctxUI.useLlm.checked,
                 useIndex: ctxUI.useIndex.checked,
+                useScout: ctxScoutWanted(),
                 pinned: ctxUI.usePins.checked ? getSelectedCodeItems() : {},
               }),
             });
@@ -4859,6 +4986,10 @@
               for (const part of parts) {
                 if (!part.startsWith("data:")) continue;
                 const ev = JSON.parse(part.slice(5).trim());
+                if (ev.type === "step" && ev.stage === "scout" && ev.detail?.status === "waiting") {
+                  ctxUI.runBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-2"></i>Scout searching ${ev.detail.seconds}s...`;
+                  continue;
+                }
                 if (ev.type === "step") addCtxTrace(ev.stage, ctxTraceDetail(ev.stage, ev.detail || {}));
                 else if (ev.type === "result") renderCtxResult(ev.result);
                 else if (ev.type === "error") addCtxTrace("error", escapeHtml(ev.error), true);
@@ -4873,12 +5004,21 @@
           }
         }
 
-        // --- Gemini round trip: compile -> paste into Gemini -> paste answer back
-        let lastGemini = { task: "", outputMode: "cursor_edits" };
+        // --- Export/import round trip: compile -> paste into any model -> import the answer
+        let lastGemini = { task: "", outputMode: "json_changes" };
+        const JSON_MODES = new Set(["json_changes", "json_review", "json_plan"]);
+        // Follow-ups stay in the format family the user picked (JSON vs text blocks).
+        function followUpMode(kind) {
+          const json = JSON_MODES.has(lastGemini.outputMode);
+          return kind === "review" ? (json ? "json_review" : "review") : (json ? "json_changes" : "cursor_edits");
+        }
+        function ctxScoutWanted() {
+          return !ctxUI.scoutRow.classList.contains("hidden") && ctxUI.useScout.checked;
+        }
 
         async function compileForGemini({ task, outputMode, button, statusEl } = {}) {
           task = (task ?? ctxUI.task.value).trim();
-          outputMode = outputMode || ctxUI.outputMode.value || "cursor_edits";
+          outputMode = outputMode || ctxUI.outputMode.value || "json_changes";
           button = button || ctxUI.copyGemini;
           statusEl = statusEl || ctxUI.stats;
           if (!task || !currentSessionId) {
@@ -4892,9 +5032,11 @@
           const usePins = ctxUI.usePins.checked;
           const original = button.innerHTML;
           button.disabled = true;
-          button.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2"></i>Compiling...';
+          button.innerHTML = ctxScoutWanted()
+            ? '<i class="fa-solid fa-spinner fa-spin mr-2"></i>Scout + compiling (1-3 min)...'
+            : '<i class="fa-solid fa-spinner fa-spin mr-2"></i>Compiling...';
           try {
-            const response = await fetch("/gemini/compile", {
+            const response = await fetch("/export/compile", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -4906,6 +5048,7 @@
                 autoExpand: true,
                 useLlm: false,
                 useIndex: ctxUI.useIndex.checked,
+                useScout: ctxScoutWanted(),
                 intent: ctxUI.intent.value,
                 selected_items: usePins ? getSelectedCodeItems() : {},
                 selected_summaries: usePins ? getSelectedSummaryItems() : [],
@@ -4917,11 +5060,12 @@
             const data = await response.json();
             if (!response.ok) throw new Error(data.error || "Failed to compile context");
 
-            await navigator.clipboard.writeText(data.geminiPrompt);
+            await navigator.clipboard.writeText(data.prompt);
             lastGemini = { task, outputMode: data.outputMode };
             const parts = [
-              `Copied <b class="text-white">~${data.approxTokens.toLocaleString()}</b> / ${data.budgetTokens.toLocaleString()} tokens for Gemini`,
-              `${data.pinnedCount} explicit · ${data.autoCount} auto-retrieved`,
+              `Copied <b class="text-white">~${data.approxTokens.toLocaleString()}</b> / ${data.budgetTokens.toLocaleString()} tokens`,
+              `${data.pinnedCount} explicit · ${data.autoCount} auto-retrieved${data.engineerMeta?.scout ? " (with scout)" : ""}`,
+              data.responseFormat === "json" ? "answer format: JSON" : "answer format: text blocks",
             ];
             if (data.secretsRedacted) parts.push(`${data.secretsRedacted} secret(s) redacted`);
             let html = parts.join(" · ");
@@ -4931,9 +5075,9 @@
               html += `<div class="text-xs text-gray-400 mt-1">${data.resolvedMentions.map(escapeHtml).join(" · ")}</div>`;
             if (data.engineerMeta?.error)
               html += `<div class="text-yellow-400 text-xs mt-1">${escapeHtml(data.engineerMeta.error)}</div>`;
-            html += `<div class="text-xs text-gray-400 mt-1">Paste into Gemini, then bring the answer back with <b>Insert Gemini answer</b>.</div>`;
+            html += `<div class="text-xs text-gray-400 mt-1">Paste into any model (Gemini, Claude, ChatGPT, local), then bring the answer back with <b>Import answer</b>.</div>`;
             statusEl.innerHTML = html;
-            ctxFlash(button, '<i class="fa-solid fa-check mr-1"></i>Copied for Gemini');
+            ctxFlash(button, '<i class="fa-solid fa-check mr-1"></i>Copied prompt');
             return data;
           } catch (error) {
             ctxFlash(button, '<i class="fa-solid fa-xmark mr-1"></i>Copy failed');
@@ -4960,8 +5104,10 @@
           undoBtn: document.getElementById("gem-undo-btn"),
           patchBtn: document.getElementById("gem-patch-btn"),
           repairBtn: document.getElementById("gem-repair-btn"),
+          jsonBtn: document.getElementById("gem-json-btn"),
           results: document.getElementById("gem-results"),
         };
+        const GEM_ACTION_BTNS = () => [gemUI.applyBtn, gemUI.patchBtn, gemUI.repairBtn, gemUI.jsonBtn];
         let gemPreview = null;
         let gemPreviewAnswer = "";
         let gemUndoDepth = 0;
@@ -5006,11 +5152,38 @@
                 ? `<details class="mt-1"><summary class="cursor-pointer text-gray-400">Closest current text (lines ${e.closest.start}-${e.closest.end}, ${Math.round(e.closest.similarity * 100)}% similar)</summary><pre class="modal-code-preview text-xs whitespace-pre-wrap mt-1">${escapeHtml(e.closest.text)}</pre></details>`
                 : "";
               const search = e.search
-                ? `<details class="mt-1"><summary class="cursor-pointer text-gray-400">Gemini's SEARCH text</summary><pre class="modal-code-preview text-xs whitespace-pre-wrap mt-1">${escapeHtml(e.search)}</pre></details>`
+                ? `<details class="mt-1"><summary class="cursor-pointer text-gray-400">The answer's search text</summary><pre class="modal-code-preview text-xs whitespace-pre-wrap mt-1">${escapeHtml(e.search)}</pre></details>`
                 : "";
-              return `<div class="text-xs text-red-300 mt-1">Edit #${e.index} (${escapeHtml(e.kind)}, answer line ${e.line}): ${escapeHtml(e.error)}${closest}${search}</div>`;
+              return `<div class="text-xs text-red-300 mt-1">${gemEditRef(e)}: ${escapeHtml(e.error)}${closest}${search}</div>`;
             })
             .join("");
+        }
+
+        // JSON changes are numbered; text blocks are located by answer line.
+        function gemEditRef(e) {
+          return e.line ? `Edit #${e.index} (${escapeHtml(e.kind)}, answer line ${e.line})` : `Change #${e.index} (${escapeHtml(e.kind)})`;
+        }
+
+        const SEVERITY_CLS = {
+          critical: "bg-red-800 text-red-100", high: "bg-red-700 text-red-100", medium: "bg-yellow-700 text-yellow-100",
+          low: "bg-blue-800 text-blue-100", info: "bg-gray-700 text-gray-200",
+        };
+        function renderGemHeader(p) {
+          const out = [];
+          if (p.summary) out.push(`<div class="text-sm text-white"><i class="fa-solid fa-quote-left mr-1 text-gray-500"></i>${escapeHtml(p.summary)}</div>`);
+          if (p.plan?.length)
+            out.push(`<ol class="list-decimal ml-5 text-xs text-gray-300 space-y-0.5">${p.plan.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ol>`);
+          if (p.findings?.length)
+            out.push(`<div class="space-y-1">${p.findings
+              .map((f) => `<div class="p-2 rounded border mongodb-border bg-gray-900/60 text-xs">
+                  <span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${SEVERITY_CLS[f.severity] || SEVERITY_CLS.info}">${escapeHtml(f.severity.toUpperCase())}</span>
+                  ${f.path ? `<code class="text-white ml-1">${escapeHtml(f.path)}${f.line ? ":" + f.line : ""}</code>` : ""}
+                  <div class="mt-1 text-gray-200">${escapeHtml(f.issue)}</div>
+                  ${f.quote ? `<pre class="modal-code-preview text-xs whitespace-pre-wrap mt-1">${escapeHtml(f.quote)}</pre>` : ""}
+                  ${f.fix ? `<div class="mt-1 text-green-300">Fix: ${escapeHtml(f.fix)}</div>` : ""}
+                </div>`)
+              .join("")}</div>`);
+          return out.length ? `<div class="p-3 rounded-md border mongodb-border space-y-2">${out.join("")}</div>` : "";
         }
 
         function renderGem(p) {
@@ -5021,9 +5194,10 @@
           if (counts.error) bits.push(`<b class="text-red-400">${counts.error} blocked</b>`);
           if (counts.unchanged) bits.push(`${counts.unchanged} already applied`);
           if (p.problems.length) bits.push(`<b class="text-red-400">${p.problems.length} unusable block(s)</b>`);
+          const fmt = p.format === "json" ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-gray-700 text-gray-200 mr-1">JSON</span>' : "";
           let stats = p.editCount
-            ? `${p.editCount} edit block(s) → ${bits.join(" · ")}`
-            : "No edit blocks found — this looks like an analysis answer. <b>Add to chat</b> keeps it in context.";
+            ? `${fmt}${p.editCount} ${p.format === "json" ? "change(s)" : "edit block(s)"} → ${bits.join(" · ")}`
+            : `${fmt}No edits found — this looks like an analysis answer. <b>Add to chat</b> keeps it in context.`;
           if (!p.canApply && p.applyBlockedReason)
             stats += `<div class="text-yellow-400 text-xs mt-1">${escapeHtml(p.applyBlockedReason)}</div>`;
           (p.notes || []).forEach((n) => (stats += `<div class="text-xs text-gray-400 mt-1">${escapeHtml(n)}</div>`));
@@ -5032,7 +5206,7 @@
           const problems = p.problems
             .map(
               (pr) => `<div class="p-2 rounded border border-red-800 bg-red-900/20 text-xs text-red-300">
-                 Edit #${pr.index} (${escapeHtml(pr.kind)}, answer line ${pr.line}${pr.path ? `, path <code>${escapeHtml(pr.path)}</code>` : ""}): ${escapeHtml(pr.error)}
+                 ${gemEditRef(pr)}${pr.path ? `, path <code>${escapeHtml(pr.path)}</code>` : ""}: ${escapeHtml(pr.error)}
                </div>`
             )
             .join("");
@@ -5049,21 +5223,32 @@
                 : "";
               return `<div class="p-3 rounded-md bg-gray-900/60 border mongodb-border" data-gem-file="${i}">
                  <div class="flex items-center gap-2 flex-wrap">
-                   <input type="checkbox" class="gem-pick h-4 w-4 rounded" data-path="${escapeHtml(f.path)}" ${canPick ? "checked" : "disabled"} />
+                   <input type="checkbox" class="gem-pick h-4 w-4 rounded" data-path="${escapeHtml(f.path)}" data-partner="${escapeHtml(f.renamedTo || f.renamedFrom || "")}" ${canPick ? "checked" : "disabled"} />
                    <span class="font-mono text-sm text-white break-all">${escapeHtml(f.path)}</span>
                    <span class="gem-badge px-1.5 py-0.5 rounded text-[10px] font-bold ${st.cls}">${st.label}</span>
-                   ${f.created ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-700 text-purple-100">NEW FILE</span>' : ""}
+                   ${f.created && !f.renamedFrom ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-700 text-purple-100">NEW FILE</span>' : ""}
+                   ${f.deleted && !f.renamedTo ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-900 text-red-100">DELETE</span>' : ""}
+                   ${f.renamedTo ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-700 text-purple-100">RENAMED → ${escapeHtml(f.renamedTo)}</span>` : ""}
+                   ${f.renamedFrom ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-700 text-purple-100">RENAMED FROM ${escapeHtml(f.renamedFrom)}</span>` : ""}
                    ${f.status === "ok" ? `<span class="text-xs text-green-400">+${f.added}</span><span class="text-xs text-red-400">-${f.removed}</span>` : ""}
                  </div>${warnings}${err}${gemEditErrors(f)}${diff}
                </div>`;
             })
             .join("");
-          gemUI.results.innerHTML = problems + files || "";
+          gemUI.results.innerHTML = renderGemHeader(p) + problems + files || "";
+          // A rename is two files that must be applied together.
+          gemUI.results.querySelectorAll(".gem-pick[data-partner]").forEach((cb) =>
+            cb.addEventListener("change", () => {
+              const partner = cb.dataset.partner && gemUI.results.querySelector(`.gem-pick[data-path="${CSS.escape(cb.dataset.partner)}"]`);
+              if (partner && !partner.disabled) partner.checked = cb.checked;
+            })
+          );
 
-          [gemUI.applyBtn, gemUI.patchBtn, gemUI.repairBtn].forEach((b) => b.classList.remove("hidden"));
+          GEM_ACTION_BTNS().forEach((b) => b.classList.remove("hidden"));
           gemUI.applyBtn.disabled = !(p.canApply && counts.ok);
           gemUI.patchBtn.disabled = !p.patch;
           gemUI.repairBtn.disabled = !p.repairPrompt;
+          gemUI.jsonBtn.disabled = !(p.changeset?.changes || []).length;
           gemUI.undoBtn.disabled = gemUndoDepth === 0;
           renderGemFollowups(p);
         }
@@ -5073,8 +5258,8 @@
           if (p.needContext?.length) {
             const tokens = p.needContext.map((t) => "@" + t).join(" ");
             out.push(`<div class="p-2 rounded border mongodb-border text-xs text-gray-300">
-                Gemini asked for more context: <span class="font-mono">${escapeHtml(tokens)}</span>
-                <button id="gem-followup-btn" class="mt-2 w-full px-3 py-1.5 rounded-md mongodb-green-bg mongodb-green-bg-hover font-semibold"><i class="fa-brands fa-google mr-1"></i>Copy follow-up prompt with these</button>
+                The model asked for more context: <span class="font-mono">${escapeHtml(tokens)}</span>
+                <button id="gem-followup-btn" class="mt-2 w-full px-3 py-1.5 rounded-md mongodb-green-bg mongodb-green-bg-hover font-semibold"><i class="fa-solid fa-file-export mr-1"></i>Copy follow-up prompt with these</button>
               </div>`);
           }
           if (p.nextTask) {
@@ -5095,7 +5280,7 @@
           });
           document.getElementById("gem-nexttask-btn")?.addEventListener("click", () => {
             ctxUI.task.value = p.nextTask;
-            ctxUI.outputMode.value = "cursor_edits";
+            ctxUI.outputMode.value = followUpMode("edit");
             closeGem();
             openCtx();
           });
@@ -5111,7 +5296,7 @@
           gemUI.previewBtn.disabled = true;
           gemUI.previewBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2"></i>Checking...';
           try {
-            const res = await fetch("/gemini/answer/preview", {
+            const res = await fetch("/import/preview", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -5188,7 +5373,7 @@
           gemBusy = true;
           gemUI.applyBtn.disabled = true;
           try {
-            const res = await fetch("/gemini/answer/apply", {
+            const res = await fetch("/import/apply", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ sessionId: currentSessionId, answer: gemPreviewAnswer, paths, baseHashes }),
@@ -5207,7 +5392,7 @@
               cb.checked = false;
               cb.disabled = true;
             });
-            [gemUI.applyBtn, gemUI.patchBtn, gemUI.repairBtn].forEach((b) => b.classList.add("hidden"));
+            GEM_ACTION_BTNS().forEach((b) => b.classList.add("hidden"));
             gemUI.undoBtn.disabled = false;
             gemUI.stats.innerHTML =
               `<b class="text-green-400"><i class="fa-solid fa-circle-check mr-1"></i>Applied ${data.applied.length} file(s).</b> ` +
@@ -5246,11 +5431,11 @@
             <div class="space-y-2">
               <div class="flex flex-col sm:flex-row sm:items-center gap-3 p-3 rounded-md mongodb-dark-bg border mongodb-border">
                 <div class="flex-1 min-w-0">
-                  <div class="font-semibold text-sm"><i class="fa-solid fa-shield-halved mr-1 text-green-400"></i>1 · Verify the change with Gemini</div>
-                  <div class="text-xs text-gray-400 mt-0.5">Copies a review prompt of the edited files and the diff. Paste it into Gemini, then paste its answer back here.</div>
+                  <div class="font-semibold text-sm"><i class="fa-solid fa-shield-halved mr-1 text-green-400"></i>1 · Verify the change</div>
+                  <div class="text-xs text-gray-400 mt-0.5">Copies a review prompt of the edited files and the diff. Paste it into any model (a second opinion works best), then import its answer here.</div>
                 </div>
                 <button data-next="verify" class="px-3 py-2 text-xs font-semibold rounded-md mongodb-green-bg mongodb-green-bg-hover whitespace-nowrap">
-                  <i class="fa-brands fa-google mr-1"></i>Copy review prompt
+                  <i class="fa-solid fa-file-export mr-1"></i>Copy review prompt
                 </button>
               </div>
               <div class="p-3 rounded-md mongodb-dark-bg border mongodb-border space-y-2">
@@ -5262,7 +5447,7 @@
                   <textarea data-next="task" rows="2" placeholder="e.g. Add verify_password() for the new salt$hash format"
                     class="flex-1 p-2 rounded bg-gray-800 border mongodb-border text-xs focus:outline-none focus:ring-2 focus:ring-green-500"></textarea>
                   <button data-next="copy" class="px-3 py-2 text-xs font-semibold rounded-md mongodb-green-bg mongodb-green-bg-hover whitespace-nowrap self-stretch sm:self-auto">
-                    <i class="fa-brands fa-google mr-1"></i>Copy next prompt
+                    <i class="fa-solid fa-file-export mr-1"></i>Copy next prompt
                   </button>
                 </div>
               </div>
@@ -5277,7 +5462,7 @@
               </div>
             </div>
             <div class="text-xs text-gray-500">
-              After copying a prompt: paste it into Gemini, paste the answer back here, then Preview → Apply again.
+              After copying a prompt: paste it into your model, import the answer here, then Preview → Apply again.
               <button data-next="reset" class="underline hover:text-white ml-1">Start over with a new answer</button>
             </div>`;
           gemUI.results.prepend(card);
@@ -5294,7 +5479,7 @@
               task: `Review the change you just made for this task: "${lastGemini.task || "the previous task"}". ` +
                 `Check the edited code ${mentions} and the diff @diff for bugs, regressions, missed callers and security issues. ` +
                 `Emit fixes only where needed.`,
-              outputMode: "review",
+              outputMode: followUpMode("review"),
               button: e.currentTarget,
               statusEl: gemUI.stats,
             });
@@ -5305,7 +5490,7 @@
             if (!next.value.trim()) return next.focus();
             const ok = await compileForGemini({
               task: `${next.value.trim()}\n\nThis builds on the change just applied to ${mentions} (see @diff).`,
-              outputMode: "cursor_edits",
+              outputMode: followUpMode("edit"),
               button: e.currentTarget,
               statusEl: gemUI.stats,
             });
@@ -5328,7 +5513,7 @@
             const fence = diffText.includes("```") ? "````" : "```";
             createMessage(
               "assistant",
-              `**Applied Gemini edits** to ${appliedPaths.map((p) => "`" + p + "`").join(", ")}.\n\n` +
+              `**Applied imported edits** to ${appliedPaths.map((p) => "`" + p + "`").join(", ")}.\n\n` +
                 `${fence}diff\n${diffText}${fence}\n\nThe changed files are selected as context. Ask anything about them.`
             );
             renderActiveConversation();
@@ -5338,7 +5523,7 @@
           });
           el("reset").addEventListener("click", () => {
             startNextRound();
-            [gemUI.applyBtn, gemUI.patchBtn, gemUI.repairBtn].forEach((b) => {
+            GEM_ACTION_BTNS().forEach((b) => {
               b.classList.remove("hidden");
               b.disabled = true;
             });
@@ -5353,7 +5538,7 @@
           gemBusy = true;
           gemUI.undoBtn.disabled = true;
           try {
-            const res = await fetch("/gemini/answer/undo", {
+            const res = await fetch("/import/undo", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ sessionId: currentSessionId }),
@@ -5365,9 +5550,9 @@
               .map((r) => `<code>${escapeHtml(r.path)}</code>${r.deleted ? " (removed)" : ""}`)
               .join(", ")}. ${gemUI.answer.value.trim()
                 ? "Click <b>Preview edits</b> to re-apply, or paste a new answer."
-                : "Paste Gemini's next answer to continue."}`;
+                : "Paste the model's next answer to continue."}`;
             gemUI.results.innerHTML = "";
-            [gemUI.applyBtn, gemUI.patchBtn, gemUI.repairBtn].forEach((b) => {
+            GEM_ACTION_BTNS().forEach((b) => {
               b.classList.remove("hidden");
               b.disabled = true;
             });
@@ -5383,7 +5568,7 @@
         function addGemToChat() {
           const answer = gemUI.answer.value.trim();
           if (!answer || !activeConversationId) return;
-          createMessage("assistant", `**Gemini** _(pasted answer)_\n\n${answer}`);
+          createMessage("assistant", `**Imported answer** _(pasted)_\n\n${answer}`);
           renderActiveConversation();
           updateChatUI();
           closeGem();
@@ -5490,7 +5675,10 @@
         gemUI.applyBtn.addEventListener("click", applyGem);
         gemUI.undoBtn.addEventListener("click", undoGem);
         gemUI.chatBtn.addEventListener("click", addGemToChat);
-        gemUI.patchBtn.addEventListener("click", () => gemPreview?.patch && ctxDownload("gemini-answer.patch", gemPreview.patch));
+        gemUI.patchBtn.addEventListener("click", () => gemPreview?.patch && ctxDownload("answer.patch", gemPreview.patch));
+        gemUI.jsonBtn.addEventListener("click", () =>
+          gemPreview?.changeset && ctxDownload("changes.json", JSON.stringify(gemPreview.changeset, null, 2) + "\n")
+        );
         gemUI.repairBtn.addEventListener("click", () => gemPreview?.repairPrompt && ctxCopy(gemUI.repairBtn, gemPreview.repairPrompt));
         ctxUI.task.addEventListener("keydown", (e) => {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) runCtx();

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""code-xplorer: local-first code analysis & Cursor-style context compiler for Gemini.
+"""code-xplorer: local-first code analysis & Cursor-style context compiler for any model.
 
 Flask orchestrator wiring together the xplorer package:
 - Bounded session store with locked operations
 - Path traversal protection, symlink validation, and automatic secret redaction
 - Timeout-guarded, non-interactive Git subprocesses (GIT_TERMINAL_PROMPT=0)
-- Cursor-style @mention resolver (@file, @symbol, @diff, @tree) + Gemini XML prompt compiler
+- Cursor-style @mention resolver (@file, @symbol, @diff, @tree) + model-agnostic prompt export
+- Import of answers as JSON changes (xplorer.changes/1), SEARCH/REPLACE, full files or diffs
+- Optional Wayfinder scout retrieval (SCOUT_KEY + SCOUT_GATEWAY_URL + VS)
 """
 from __future__ import annotations
 
@@ -37,10 +39,12 @@ from pymongo.errors import ConnectionFailure, OperationFailure
 from werkzeug.exceptions import HTTPException
 
 from xplorer import db as dbmod
-from xplorer import gemini_bridge as gb
+from xplorer import changeset as cs
 from xplorer import indexer as idx
 from xplorer import parsing
 from xplorer import pipeline as pipe
+from xplorer import roundtrip as rt
+from xplorer import scout_bridge as sb
 from xplorer.agent import ChatAgent
 from xplorer.config import load_config
 from xplorer.context_engineer import INTENTS, ContextEngineer, RepoIndex, est_tokens, is_sensitive_path
@@ -62,8 +66,8 @@ GIT_CLONE_TIMEOUT = int(os.getenv("XPLORER_GIT_TIMEOUT", "180"))
 GIT_DIFF_TIMEOUT = 20
 MAX_FILE_BYTES_IN_PROMPT = int(os.getenv("XPLORER_MAX_PROMPT_FILE_BYTES", "512000"))
 MAX_EDIT_FILE_BYTES = 5 * 1024 * 1024
-GEMINI_UNDO_DEPTH = 10
-# Generated/tooling directories that answers pasted back from Gemini may never write into.
+IMPORT_UNDO_DEPTH = 10
+# Generated/tooling directories that imported answers may never write into.
 NO_WRITE_DIRS = {".git", "__pycache__", "node_modules", "venv", ".venv", ".mypy_cache",
                  ".pytest_cache", ".next", ".xplorer"}
 
@@ -74,7 +78,7 @@ RAW_ALLOWED_ROOTS = [
 ]
 ALLOWED_ROOTS: List[Path] = [Path(p).expanduser().resolve() for p in RAW_ALLOWED_ROOTS]
 
-# Never leak secrets into MongoDB, UI payloads, or pasted Gemini prompts.
+# Never leak secrets into MongoDB, UI payloads, or exported prompts.
 SENSITIVE_FILE_PATTERNS = (
     ".env",
     ".env.*",
@@ -132,6 +136,7 @@ class SessionStore:
                 "git_url": None,
                 "source": None,
                 "change_summary": None,
+                "scout": {"state": "off", "reason": scout_cfg.disabled_reason, "root": None},
             }
             self._sessions[session_id] = session
             return session_id, session
@@ -198,6 +203,8 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
 config = load_config()
 registry = ModelRegistry(config)
 sessions = SessionStore()
+scout_cfg = sb.load_scout_config()
+scout_client = sb.ScoutClient(scout_cfg)
 
 mongo_client: Optional[MongoClient] = None
 db = None
@@ -548,8 +555,8 @@ def process_and_index_snippets(
         return False
 
     if code_collection is None:
-        # Local-only / Gemini context compilation still works even without MongoDB!
-        msg = "MongoDB offline — local AST & Gemini Context Compiler ready (vector search disabled)."
+        # Local-only context compilation and export still work without MongoDB.
+        msg = "MongoDB offline — local AST & prompt export ready (vector search disabled)."
         logger.warning(f"[{session_id}] {msg}")
         sessions.mutate(session_id, lambda s: s.update({
             "indexing_status": {"running": False, "progress": 0, "total": 0, "message": msg}
@@ -688,6 +695,14 @@ def background_scan_and_index(session_id: str, path_or_url: str) -> None:
         session = sessions.get(session_id)
         if session is None:
             return
+
+        if repo_info:
+            kept = _keep_clone_for_scout(session_id, scan_path, repo_info["url"])
+            if kept:
+                scan_path, is_temp_dir = kept, False
+                _start_scout(session_id, kept, repo_info["url"])
+        else:
+            _start_scout(session_id, scan_path)
 
         # Warm deterministic RepoIndex immediately for fast @mentions / ContextEngineer
         threading.Thread(
@@ -1149,7 +1164,95 @@ def _repo_index_for(session: Dict[str, Any]) -> RepoIndex:
         return index
 
 
-# --- Flask Routes (100% Backward Compatible + Gemini Compiler) ------------
+# --- Scout (Wayfinder agentic search), optional ---------------------------
+def _set_scout(session_id: str, **fields: Any) -> None:
+    def update(s: Dict[str, Any]) -> None:
+        state = dict(s.get("scout") or {})
+        state.update(fields, updated_at=time.time())
+        s["scout"] = state
+    sessions.mutate(session_id, update)
+
+
+def _scout_lifecycle(session_id: str, scan_path: str, git_url: Optional[str] = None) -> None:
+    """Background: policy check -> model warm-up trigger -> `scout sync --wait`."""
+    try:
+        checkout = sb.git_checkout(scan_path)
+        if checkout is None:
+            _set_scout(session_id, state="blocked", reason="Scout needs a git checkout (this scan has none).")
+            return
+        root, prefix = checkout
+        allowed, reason = sb.check_policy(scout_cfg, root, git_url)
+        if not allowed:
+            _set_scout(session_id, state="blocked", reason=reason, root=None)
+            return
+        _set_scout(session_id, state="syncing", reason=reason, root=root, prefix=prefix, error=None)
+        try:
+            # Scale-to-zero model: start the cold start now so the first search is fast.
+            scout_client.warm(root, trigger=True)
+            _set_scout(session_id, warm_started_at=time.time())
+        except sb.ScoutError as exc:
+            logger.info(f"[{session_id}] Scout warm-up trigger failed: {exc.code}")
+        status = scout_client.sync(root, wait=True)
+        ready = status.get("state") in ("ready", "partial")
+        _set_scout(session_id, state="ready" if ready else "error", index_state=status.get("state"),
+                   coverage=status.get("coverage"),
+                   error=None if ready else f"Index state is {status.get('state')!r} after sync.")
+    except sb.ScoutError as exc:
+        logger.warning(f"[{session_id}] Scout unavailable: {exc.code}: {exc.message}")
+        _set_scout(session_id, state="error", error=f"{exc.code}: {exc.message}"[:300])
+    except Exception as exc:
+        logger.exception(f"[{session_id}] Scout lifecycle failed")
+        _set_scout(session_id, state="error", error=type(exc).__name__)
+
+
+def _start_scout(session_id: str, scan_path: str, git_url: Optional[str] = None) -> None:
+    if not scout_cfg.enabled:
+        return
+    _set_scout(session_id, state="checking", reason=None, error=None)
+    threading.Thread(target=_scout_lifecycle, args=(session_id, scan_path, git_url), daemon=True,
+                     name=f"scout-{session_id[:6]}").start()
+
+
+def _keep_clone_for_scout(session_id: str, clone_path: str, repo_url: str) -> Optional[str]:
+    """GitHub scans clone into a temp dir that is deleted afterwards; scout needs a
+    checkout that lives on. Keep public clones in the scout checkout cache."""
+    if not scout_cfg.enabled:
+        return None
+    slug = sb.github_slug(repo_url)
+    allowed, reason = sb.check_policy(scout_cfg, clone_path, repo_url)
+    if not allowed or not slug:
+        _set_scout(session_id, state="blocked", reason=reason)
+        return None
+    try:
+        return sb.adopt_checkout(clone_path, scout_cfg.checkout_cache, slug)
+    except OSError as exc:
+        _set_scout(session_id, state="error", error=f"Could not keep the clone for scout ({exc}).")
+        return None
+
+
+def _session_scout(session: Optional[Dict[str, Any]], want: bool = True) -> Optional[sb.SessionScout]:
+    state = (session or {}).get("scout") or {}
+    if not want or not scout_cfg.enabled or state.get("state") != "ready" or not state.get("root"):
+        return None
+    return sb.SessionScout(scout_client, state["root"], session.get("scanned_files_data", {}),
+                           prefix=state.get("prefix") or "")
+
+
+def _scout_public(session: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    state = (session or {}).get("scout") or {}
+    return {
+        "configured": scout_cfg.enabled,
+        "reason": state.get("reason") or scout_cfg.disabled_reason,
+        "state": state.get("state") or "off",
+        "error": state.get("error"),
+        "coverage": state.get("coverage"),
+        "indexState": state.get("index_state"),
+        "warmStartedAt": state.get("warm_started_at"),
+        "repoPolicy": scout_cfg.repo_policy,
+    }
+
+
+# --- Flask Routes ---------------------------------------------------------
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -1194,6 +1297,7 @@ def get_scan_status(session_id: str):
         "displayName": session.get("display_name"),
         "indexingStatus": session.get("indexing_status", {}),
         "changeSummary": session.get("change_summary"),
+        "scout": _scout_public(session),
     }
 
     if session.get("scan_complete") and not session.get("files_sent"):
@@ -1313,11 +1417,13 @@ def summarize():
     return jsonify({"answer": answer})
 
 
-# --- Cursor-to-Gemini Context & Prompt Compiler Routes --------------------
+# --- Export: @mentions + context compiler -> paste-ready prompt ----------
+# The /gemini/* paths are kept as aliases of the model-agnostic routes.
+@app.route("/mentions/autocomplete", methods=["GET"])
 @app.route("/gemini/autocomplete", methods=["GET"])
-def gemini_autocomplete():
+def mentions_autocomplete():
     """ Powers Cursor-style '@' autocomplete dropdown in the UI:
-    GET /gemini/autocomplete?sessionId=...&q=agent """
+    GET /mentions/autocomplete?sessionId=...&q=agent """
     session = sessions.get(request.args.get("sessionId"))
     if not session:
         return jsonify({"items": []})
@@ -1356,11 +1462,12 @@ def gemini_autocomplete():
     return jsonify({"items": suggestions[:30]})
 
 
+@app.route("/export/compile", methods=["POST"])
 @app.route("/gemini/compile", methods=["POST"])
-def gemini_compile():
-    """Compile a paste-ready Gemini prompt: @mentions + UI selections (explicit
-    context) + ContextEngineer auto-retrieval for the rest of the budget, wrapped
-    in a strict output contract that /gemini/answer/* can parse back."""
+def export_compile():
+    """Compile a paste-ready prompt for any model: @mentions + UI selections
+    (explicit context) + ContextEngineer auto-retrieval (optionally scout) for the
+    rest of the budget, wrapped in a strict response contract that /import/* parses."""
     data = get_json_body()
     session = sessions.get(data.get("sessionId"))
     if not session or not session.get("scanned_files_data"):
@@ -1372,10 +1479,10 @@ def gemini_compile():
     if len(raw_task) > 50_000:
         return jsonify({"error": "Task is too long (max 50,000 characters)."}), 400
 
-    output_mode = data.get("outputMode") or "cursor_edits"
-    if output_mode not in gb.OUTPUT_MODES:
+    output_mode = data.get("outputMode") or rt.DEFAULT_OUTPUT_MODE
+    if output_mode not in rt.OUTPUT_MODES:
         return jsonify({"error": f"Unknown outputMode '{output_mode}'.",
-                        "allowed": list(gb.OUTPUT_MODES)}), 400
+                        "allowed": list(rt.OUTPUT_MODES)}), 400
 
     try:
         budget = int(data.get("budget") or 120_000)
@@ -1387,6 +1494,7 @@ def gemini_compile():
     auto_expand = _as_bool(data.get("autoExpand"), True)
     use_llm = _as_bool(data.get("useLlm"), False)
     use_index = _as_bool(data.get("useIndex"), True)
+    use_scout = _as_bool(data.get("useScout"), False)
     intent = data.get("intent") if data.get("intent") in INTENTS else "auto"
     scanned = session["scanned_files_data"]
 
@@ -1422,6 +1530,7 @@ def gemini_compile():
             codebase_id=session.get("codebase_id"),
             repo_path=session.get("local_path"),
             repo_name=session.get("display_name") or "repo",
+            scout=_session_scout(session) if use_scout else None,
         )
         excluded_cost = sum(scanned[p]["char_count"] // 4 + 40 for p in full_paths)
         result = None
@@ -1437,7 +1546,7 @@ def gemini_compile():
                 if event.get("type") == "result":
                     result = event["result"]
         except Exception as exc:
-            logger.exception("Gemini compile: context engineer failed")
+            logger.exception("Export compile: context engineer failed")
             engineer_meta = {"error": f"Auto-retrieval failed: {exc}"}
         if result and engineer.last_pack:
             auto_blocks = [b for b in engineer.last_pack["blocks"]
@@ -1446,6 +1555,7 @@ def gemini_compile():
             engineer_meta = {
                 "intent": result["intent"],
                 "usedTokens": result["used_tokens"],
+                "scout": bool(engineer.scout is not None and engineer._scout_result is not None),
                 "stats": result["stats"],
                 "selections": [
                     {k: s[k] for k in ("path", "tier", "role", "reasons")}
@@ -1459,7 +1569,13 @@ def gemini_compile():
     if repo_map:
         tree_str = ""  # the engineer's repo map is a richer, budget-aware tree
 
-    prompt, approx_tokens, redacted = gb.build_prompt(
+    # Version tags let the import warn when a file changed after this export.
+    for block in explicit + auto_blocks:
+        path = block.get("path")
+        if path in scanned and block.get("fidelity") in ("full", "snippet", "symbol"):
+            block["sha"] = cs.content_tag(scanned[path]["content"])
+
+    prompt, approx_tokens, redacted = rt.build_prompt(
         repo_name=session.get("display_name") or "repo",
         task=clean_task,
         explicit_blocks=explicit,
@@ -1470,7 +1586,9 @@ def gemini_compile():
     )
 
     return jsonify({
-        "geminiPrompt": prompt,
+        "prompt": prompt,
+        "geminiPrompt": prompt,  # legacy key
+        "responseFormat": rt.mode_format(output_mode),
         "approxTokens": approx_tokens,
         "budgetTokens": budget,
         "overBudget": approx_tokens > budget,
@@ -1483,8 +1601,21 @@ def gemini_compile():
     })
 
 
-# --- Gemini answer round trip: preview -> apply -> undo -------------------
-_gemini_apply_lock = threading.Lock()
+@app.route("/changes/schema", methods=["GET"])
+def changes_schema():
+    """The xplorer.changes/1 contract, for callers that use structured output APIs
+    (Gemini responseSchema, OpenAI response_format, Ollama format, ...)."""
+    return jsonify({
+        "id": cs.SCHEMA_ID,
+        "jsonSchema": cs.json_schema(),
+        "defaultMode": rt.DEFAULT_OUTPUT_MODE,
+        "modes": {name: {"label": m["label"], "format": m["format"], "contract": m["contract"]}
+                  for name, m in rt.OUTPUT_MODES.items()},
+    })
+
+
+# --- Import: any model's answer -> preview -> apply -> undo ---------------
+_import_apply_lock = threading.Lock()
 
 
 def _session_root(session: Dict[str, Any]) -> Optional[str]:
@@ -1551,9 +1682,9 @@ def _file_reader(session: Dict[str, Any]) -> Callable[[str], Optional[str]]:
     return read
 
 
-def _plan_gemini_answer(session: Dict[str, Any], answer: str) -> Dict[str, Any]:
-    resolver = gb.make_path_resolver(session.get("scanned_files_data", {}).keys(), guard=_edit_guard)
-    return gb.plan_answer(gb.parse_answer(answer), _file_reader(session), resolver)
+def _plan_import(session: Dict[str, Any], answer: str) -> Dict[str, Any]:
+    resolver = rt.make_path_resolver(session.get("scanned_files_data", {}).keys(), guard=_edit_guard)
+    return rt.plan_answer(rt.parse_answer(answer), _file_reader(session), resolver)
 
 
 def _atomic_write(target: str, text: str) -> None:
@@ -1596,6 +1727,14 @@ def _refresh_session_files(session_id: str, changes: Dict[str, Optional[str]]) -
         sessions.mutate(session_id, update)
 
     session = sessions.get(session_id)
+    live_scout = _session_scout(session)
+    if live_scout is not None:
+        def resync() -> None:
+            try:
+                scout_client.sync(live_scout.root, wait=False)  # starts a background `scout sync`
+            except sb.ScoutError as exc:
+                logger.info(f"[{session_id}] Scout re-sync after import failed: {exc.code}")
+        threading.Thread(target=resync, daemon=True, name=f"scout-resync-{session_id[:6]}").start()
     codebase_id = session.get("codebase_id") if session else None
     if code_collection is None or not codebase_id:
         return False
@@ -1620,7 +1759,7 @@ def _refresh_session_files(session_id: str, changes: Dict[str, Optional[str]]) -
                     for p, d in updated.items()
                 ], ordered=False)
         except Exception:
-            logger.exception(f"[{session_id}] Re-index after Gemini apply failed")
+            logger.exception(f"[{session_id}] Re-index after import failed")
 
     threading.Thread(target=reindex, daemon=True, name=f"reindex-{session_id[:6]}").start()
     return True
@@ -1629,15 +1768,17 @@ def _refresh_session_files(session_id: str, changes: Dict[str, Optional[str]]) -
 def _answer_from_request(data: Dict[str, Any]):
     answer = data.get("answer")
     if not isinstance(answer, str) or not answer.strip():
-        return None, (jsonify({"error": "Paste Gemini's answer first."}), 400)
-    if len(answer) > gb.MAX_ANSWER_CHARS:
+        return None, (jsonify({"error": "Paste the model's answer first."}), 400)
+    if len(answer) > rt.MAX_ANSWER_CHARS:
         return None, (jsonify({"error": "Answer is too large (max 2,000,000 characters)."}), 413)
     return answer, None
 
 
+@app.route("/import/preview", methods=["POST"])
 @app.route("/gemini/answer/preview", methods=["POST"])
-def gemini_answer_preview():
-    """Dry run: parse Gemini's answer and show exactly what would change."""
+def import_preview():
+    """Dry run: parse a model's answer (JSON changes or text blocks) and show
+    exactly what would change."""
     data = get_json_body()
     session = sessions.get(data.get("sessionId"))
     if not session:
@@ -1645,29 +1786,30 @@ def gemini_answer_preview():
     answer, err = _answer_from_request(data)
     if err:
         return err
-    output_mode = data.get("outputMode") if data.get("outputMode") in gb.OUTPUT_MODES else "cursor_edits"
+    output_mode = data.get("outputMode") if data.get("outputMode") in rt.OUTPUT_MODES else rt.DEFAULT_OUTPUT_MODE
 
-    plan = _plan_gemini_answer(session, answer)
-    payload = gb.plan_to_json(plan)
+    plan = _plan_import(session, answer)
+    payload = rt.plan_to_json(plan)
     can_apply = _session_root(session) is not None
     payload.update({
         "canApply": can_apply,
         "applyBlockedReason": None if can_apply else
             "This session was scanned from GitHub, so there is no local checkout to edit. Download the patch instead.",
         "patch": "".join(f["diff"] for f in payload["files"] if f["status"] == "ok"),
-        "repairPrompt": gb.build_repair_prompt(
+        "repairPrompt": rt.build_repair_prompt(
             repo_name=session.get("display_name") or "repo",
             task=str(data.get("task") or ""),
             plan=plan,
             output_mode=output_mode,
         ),
-        "undoDepth": len(session.get("gemini_undo") or []),
+        "undoDepth": len(session.get("import_undo") or []),
     })
     return jsonify(payload)
 
 
+@app.route("/import/apply", methods=["POST"])
 @app.route("/gemini/answer/apply", methods=["POST"])
-def gemini_answer_apply():
+def import_apply():
     """Write the selected files from a previewed answer. Each file is verified
     against its preview hash and written atomically; failures attempt rollback."""
     guard = _require_same_origin_json()
@@ -1692,8 +1834,8 @@ def gemini_answer_apply():
     if root is None:
         return jsonify({"error": "Applying edits requires a local scan; download the patch instead."}), 400
 
-    with _gemini_apply_lock:
-        plan = _plan_gemini_answer(session, answer)
+    with _import_apply_lock:
+        plan = _plan_import(session, answer)
         by_path = {f.path: f for f in plan["files"]}
         selected = []
         for path in dict.fromkeys(paths):
@@ -1706,14 +1848,24 @@ def gemini_answer_apply():
                 return jsonify({"error": f"{path} changed since the preview. Preview again before applying.",
                                 "stale": path}), 409
             selected.append(f)
+        chosen = {f.path for f in selected}
+        for f in selected:
+            partner = f.renamed_to or f.renamed_from
+            if partner and partner not in chosen:
+                return jsonify({"error": f"{f.renamed_from or f.path} → {f.renamed_to or f.path} is a rename: "
+                                         "apply both files together."}), 400
 
         written = []
         try:
             for f in selected:
-                _atomic_write(_safe_target(root, f.path), f.after)
+                target = _safe_target(root, f.path)
+                if f.after is None:
+                    os.remove(target)
+                else:
+                    _atomic_write(target, f.after)
                 written.append(f)
         except Exception as exc:
-            logger.exception("Gemini apply failed; rolling back")
+            logger.exception("Import apply failed; rolling back")
             rollback_failed = []
             for w in reversed(written):
                 try:
@@ -1740,24 +1892,26 @@ def gemini_answer_apply():
         }
 
         def push(s: Dict[str, Any]) -> None:
-            stack = s.setdefault("gemini_undo", [])
+            stack = s.setdefault("import_undo", [])
             stack.append(entry)
-            del stack[:-GEMINI_UNDO_DEPTH]
+            del stack[:-IMPORT_UNDO_DEPTH]
 
         sessions.mutate(session_id, push)
         reindexing = _refresh_session_files(session_id, {f.path: f.after for f in selected})
 
     return jsonify({
-        "applied": [{"path": f.path, "created": not f.exists,
-                     "charCount": len(f.after.replace("\r\n", "\n"))} for f in selected],
+        "applied": [{"path": f.path, "created": not f.exists, "deleted": f.after is None,
+                     "charCount": len(f.after.replace("\r\n", "\n")) if f.after is not None else 0}
+                    for f in selected],
         "undoId": entry["id"],
-        "undoDepth": len(sessions.get(session_id).get("gemini_undo") or []),
+        "undoDepth": len(sessions.get(session_id).get("import_undo") or []),
         "reindexing": reindexing,
     })
 
 
+@app.route("/import/undo", methods=["POST"])
 @app.route("/gemini/answer/undo", methods=["POST"])
-def gemini_answer_undo():
+def import_undo():
     """Revert the most recent apply, but only if none of its files were changed since."""
     guard = _require_same_origin_json()
     if guard:
@@ -1771,20 +1925,24 @@ def gemini_answer_undo():
     if root is None:
         return jsonify({"error": "Nothing to undo for a GitHub scan."}), 400
 
-    with _gemini_apply_lock:
-        stack = session.get("gemini_undo") or []
+    with _import_apply_lock:
+        stack = session.get("import_undo") or []
         if not stack:
             return jsonify({"error": "Nothing to undo."}), 400
         entry = stack[-1]
         read = _file_reader(session)
         conflicts = []
-        applied_content: Dict[str, str] = {}
+        applied_content: Dict[str, Optional[str]] = {}
         for item in entry["files"]:
             current = read(item["path"])
-            if current is None or gb.sha256(current) != item["afterHash"]:
-                conflicts.append(item["path"])
+            if item["afterHash"] is None:  # the apply deleted (or renamed away) this file
+                ok = current is None
             else:
+                ok = current is not None and rt.sha256(current) == item["afterHash"]
+            if ok:
                 applied_content[item["path"]] = current
+            else:
+                conflicts.append(item["path"])
         if conflicts:
             return jsonify({"error": "These files changed after the apply, so undo was refused: "
                                      + ", ".join(conflicts), "conflicts": conflicts}), 409
@@ -1799,11 +1957,14 @@ def gemini_answer_undo():
                     _atomic_write(target, item["before"])
                 restored[item["path"]] = item["before"]
         except Exception as exc:
-            logger.exception("Gemini undo failed; restoring applied state")
+            logger.exception("Import undo failed; restoring applied state")
             rollback_failed = []
             for path in reversed(restored):
                 try:
-                    _atomic_write(_safe_target(root, path), applied_content[path])
+                    if applied_content[path] is None:
+                        os.remove(_safe_target(root, path))
+                    else:
+                        _atomic_write(_safe_target(root, path), applied_content[path])
                 except Exception:
                     logger.exception(f"Undo rollback failed for {path}")
                     rollback_failed.append(path)
@@ -1814,14 +1975,14 @@ def gemini_answer_undo():
                     "rollbackFailed": rollback_failed,
                 }), 500
             return jsonify({"error": f"Undo failed ({exc}); applied files were restored. Try again."}), 500
-        sessions.mutate(session_id, lambda s: s["gemini_undo"].pop())
+        sessions.mutate(session_id, lambda s: s["import_undo"].pop())
         _refresh_session_files(session_id, restored)
 
     return jsonify({
         "restored": [{"path": p, "deleted": t is None,
                       "charCount": len(t.replace("\r\n", "\n")) if t is not None else 0}
                      for p, t in restored.items()],
-        "undoDepth": len(sessions.get(session_id).get("gemini_undo") or []),
+        "undoDepth": len(sessions.get(session_id).get("import_undo") or []),
     })
 
 
@@ -1840,7 +2001,8 @@ def chat():
     clean_q, mention_blocks, _ = resolve_cursor_mentions(session, user_question)
     preselected = mention_blocks + build_preselected(session, data)
 
-    agent = ChatAgent(registry, code_collection, config)
+    agent = ChatAgent(registry, code_collection, config,
+                      scout=_session_scout(session, _as_bool(data.get("useScout"), True)))
     try:
         answer, trace = agent.answer(
             session.get("codebase_id"),
@@ -1869,7 +2031,8 @@ def chat_stream():
     preselected = mention_blocks + build_preselected(session, data)
     codebase_id = session.get("codebase_id")
     history = data.get("history", [])
-    agent = ChatAgent(registry, code_collection, config)
+    agent = ChatAgent(registry, code_collection, config,
+                      scout=_session_scout(session, _as_bool(data.get("useScout"), True)))
 
     def generate():
         try:
@@ -1884,10 +2047,26 @@ def chat_stream():
 
 @app.route("/search", methods=["POST"])
 def search():
+    data = get_json_body()
+    if data.get("engine") == "scout":
+        session = sessions.get(data.get("sessionId"))
+        query = (data.get("query") or "").strip()
+        live_scout = _session_scout(session)
+        if not query or live_scout is None:
+            return jsonify({"error": "Scout search needs a query and a session whose scout index is ready.",
+                            "scout": _scout_public(session)}), 400
+        try:
+            hits = live_scout.search(query, k=10)
+        except sb.ScoutError as exc:
+            return jsonify({"error": f"Scout search failed: {exc.message}"}), 502
+        return jsonify([{"file_path": h["path"], "item_name": f"L{h['start']}-{h['end']}",
+                         "code": h["snippet"], "score": h["score"], "engine": "scout",
+                         "scoreDetails": {"value": h["score"] or 0}, "tags": ["scout"],
+                         "llm_analysis": {"summary": h["why"] or "scout semantic hit"}} for h in hits])
+
     if code_collection is None:
         return jsonify({"error": "Search is not available. Check MongoDB configuration."}), 503
 
-    data = get_json_body()
     query = (data.get("query") or "").strip()
     session = sessions.get(data.get("sessionId"))
     if not query or not session:
@@ -2088,6 +2267,7 @@ def context_engineer():
         codebase_id=session.get("codebase_id"),
         repo_path=session.get("local_path"),
         repo_name=session.get("display_name") or "repo",
+        scout=_session_scout(session, _as_bool(data.get("useScout"), False)),
     )
 
     def generate():
@@ -2111,9 +2291,50 @@ def context_engineer():
 
 
 # --- Model & Health Routes ------------------------------------------------
+@app.route("/scout/status")
+def scout_status():
+    return jsonify(_scout_public(sessions.get(request.args.get("sessionId"))))
+
+
+@app.route("/scout/sync", methods=["POST"])
+def scout_sync():
+    """Re-run policy check + warm-up + sync for the session's checkout."""
+    data = get_json_body()
+    session_id = data.get("sessionId")
+    session = sessions.get(session_id)
+    if not session:
+        return jsonify({"error": "Invalid or expired session."}), 400
+    if not scout_cfg.enabled:
+        return jsonify({"error": f"Scout is off: {scout_cfg.disabled_reason}"}), 400
+    root = (session.get("scout") or {}).get("root") or session.get("local_path")
+    if not root:
+        return jsonify({"error": "This scan has no checkout for scout."}), 400
+    if (session.get("scout") or {}).get("state") in ("checking", "syncing"):
+        return jsonify(_scout_public(session)), 202
+    _start_scout(session_id, root, session.get("git_url"))
+    return jsonify(_scout_public(sessions.get(session_id))), 202
+
+
+@app.route("/scout/warm", methods=["POST"])
+def scout_warm():
+    """Trigger the model cold start (~1 s); the model is ready a few minutes later."""
+    session = sessions.get(get_json_body().get("sessionId"))
+    live_scout = _session_scout(session)
+    if live_scout is None:
+        return jsonify({"error": "Scout is not ready for this session.", "scout": _scout_public(session)}), 400
+    try:
+        scout_client.warm(live_scout.root, trigger=True)
+    except sb.ScoutError as exc:
+        return jsonify({"error": exc.message}), 502
+    _set_scout(session["id"], warm_started_at=time.time())
+    return jsonify(_scout_public(sessions.get(session["id"])))
+
+
 @app.route("/health")
 def health():
     data = registry.health()
+    data["scout"] = {"configured": scout_cfg.enabled, "reason": scout_cfg.disabled_reason,
+                     "repoPolicy": scout_cfg.repo_policy}
     data["mongo"] = {"up": False, "indexes": []}
     if code_collection is not None and mongo_client is not None:
         try:
@@ -2270,7 +2491,7 @@ def init_backend() -> None:
                 atexit.register(mongo_client.close)
         except (ConnectionFailure, ValueError, OperationFailure) as exc:
             logger.warning(
-                f"MongoDB unavailable ({exc}). Running in stateless AST + Gemini Compiler mode."
+                f"MongoDB unavailable ({exc}). Running in stateless AST + prompt export mode."
             )
             mongo_client = db = code_collection = codebase_state_collection = pipeline_runs_collection = None
 
@@ -2295,9 +2516,11 @@ if __name__ == "__main__":
             "Set XPLORER_ALLOWED_ROOTS=/path/to/projects to sandbox local filesystem access."
         )
 
-    print("--- code-xplorer (Cursor-to-Gemini Edition) ---")
+    print("--- code-xplorer ---")
     print(f"Embedding: {registry.active_embedding_id} | LLM: {registry.active_llm}")
     print(f"Server:    http://{host}:{port}")
-    print("Gemini Compiler: POST /gemini/compile (@file, @symbol, @diff, @tree)")
+    print("Export:    POST /export/compile (@file, @symbol, @diff, @tree) -> any model")
+    print(f"Import:    POST /import/preview|apply|undo ({cs.SCHEMA_ID} JSON, SEARCH/REPLACE, diffs)")
+    print(f"Scout:     {'enabled' if scout_cfg.enabled else 'off — ' + str(scout_cfg.disabled_reason)}")
     print("-----------------------------------------------")
     app.run(host=host, port=port, debug=False, threaded=True)

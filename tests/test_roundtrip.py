@@ -1,14 +1,15 @@
-"""Gemini round trip: prompt contract, answer parsing, safe apply/undo.
+"""Export/import round trip: prompt contract, answer parsing, safe apply/undo.
 Deterministic: no LLM, no database."""
 import os
 import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 os.environ["MDB_URI"] = ""  # app.py: skip MongoDB, run in stateless mode
+os.environ["XPLORER_SCOUT"] = "off"  # never call a real scout from tests
 
 import pytest  # noqa: E402
 
-from xplorer import gemini_bridge as gb  # noqa: E402
+from xplorer import roundtrip as gb  # noqa: E402
 
 STORE = '''import threading
 
@@ -204,8 +205,281 @@ def test_prompt_contract_ends_with_task_and_redacts_secrets():
         explicit_blocks=[{"path": "cfg.py", "kind": "file", "fidelity": "full", "content": f"K='{key}'"}])
     assert key not in prompt and redacted == 1
     assert "<<<<<<< SEARCH" in prompt and "NEED_CONTEXT" in prompt
-    assert prompt.rstrip().endswith("</gemini_context_pack>")
+    assert prompt.rstrip().endswith("</context_pack>")
     assert prompt.index("<output_contract") < prompt.rindex("<task>\nAdd TTLs\n</task>")
+
+
+# ------------------------------------------------------- JSON changes (v1)
+import json  # noqa: E402
+
+from xplorer import changeset as cs  # noqa: E402
+
+DECORATED = '''import functools
+
+
+class Api:
+    @functools.cache
+    def get(self, key):
+        return key
+
+    def put(self, key, value):
+        return value
+
+
+def helper():
+    return 1
+'''
+
+
+def changes(*ops, **extra):
+    return json.dumps({"schema": cs.SCHEMA_ID, "summary": "s", "changes": list(ops), **extra})
+
+
+def test_json_answer_survives_chat_wrapping_and_applies_small_ops():
+    body = changes(
+        {"op": "replace", "path": "pkg/store.py", "find": "SESSIONS = {}", "replace": "SESSIONS: dict[str, object] = {}"},
+        {"op": "insert", "path": "pkg/store.py", "anchor": "import threading", "position": "after",
+         "content": "import time"},
+        {"op": "create", "path": "pkg/ttl.py", "content": "TTL = 60\n"},
+        need_context=["@pkg/cache.py"], next_task="wire TTL")
+    # prose around it, a fence, a trailing comma and a raw newline inside a string
+    answer = "Here you go:\n```json\n" + body[:-1] + ',}\n```\nDone.'
+    answer = answer.replace('"summary": "s"', '"summary": "two\nlines"')
+    result, files = plan(answer)
+    assert result["format"] == "json" and not result["problems"], result["problems"]
+    store = files["pkg/store.py"]
+    assert store.status == "ok" and "import threading\nimport time\n" in store.after
+    assert "SESSIONS: dict[str, object] = {}" in store.after
+    assert files["pkg/ttl.py"].after == "TTL = 60\n" and not files["pkg/ttl.py"].exists
+    assert result["need_context"] == ["pkg/cache.py"] and result["next_task"] == "wire TTL"
+    again, files2 = plan(answer, {"pkg/store.py": store.after, "pkg/ttl.py": "TTL = 60\n"})
+    assert {f.status for f in files2.values()} == {"unchanged"}
+
+
+def test_replace_symbol_reindents_warns_on_dropped_decorator_and_insert_keeps_spacing():
+    answer = changes(
+        {"op": "replace_symbol", "path": "api.py", "symbol": "Api.get",
+         "content": "def get(self, key, default=None):\n    return key or default\n"},
+        {"op": "insert", "path": "api.py", "symbol": "helper", "position": "after",
+         "content": "def helper2():\n    return 2"})
+    _, files = plan(answer, {"api.py": DECORATED})
+    f = files["api.py"]
+    assert f.status == "ok", f.edits
+    assert "    def get(self, key, default=None):\n        return key or default\n\n    def put" in f.after
+    assert "@functools.cache" not in f.after
+    assert any("drops decorator" in w for e in f.edits for w in e["warnings"])
+    assert f.after.endswith("def helper():\n    return 1\n\n\ndef helper2():\n    return 2\n")
+    _, again = plan(answer, {"api.py": f.after})
+    assert [e["status"] for e in again["api.py"].edits] == ["already-applied", "already-applied"]
+
+
+def test_line_hint_disambiguates_and_unknown_symbol_suggests():
+    dup = "x = 1\ny = 0\nx = 1\n"
+    _, files = plan(changes({"op": "replace", "path": "d.py", "find": "x = 1", "replace": "x = 2", "line": 3}),
+                    {"d.py": dup})
+    assert files["d.py"].after == "x = 1\ny = 0\nx = 2\n"
+    _, files = plan(changes({"op": "replace_symbol", "path": "api.py", "symbol": "Api.gte", "content": "x"}),
+                    {"api.py": DECORATED})
+    assert "Did you mean: Api.get" in files["api.py"].edits[0]["error"]
+
+
+def test_drift_warning_and_rename_delete_plan():
+    tag = cs.content_tag(STORE)
+    answer = changes({"op": "replace", "path": "pkg/store.py", "base": "deadbeef",
+                      "find": "SESSIONS = {}", "replace": "SESSIONS = dict()"},
+                     {"op": "rename", "path": "pkg/store.py", "to": "pkg/sessions.py"},
+                     {"op": "replace", "path": "pkg/sessions.py", "find": "class SessionStore:",
+                      "replace": "class Sessions:", "base": tag},
+                     {"op": "delete", "path": "README.md"})
+    result, files = plan(answer)
+    src, dst, readme = files["pkg/store.py"], files["pkg/sessions.py"], files["README.md"]
+    assert any("changed since the prompt was exported" in w for w in src.warnings)
+    assert src.deleted and src.renamed_to == "pkg/sessions.py"
+    assert dst.renamed_from == "pkg/store.py" and dst.before is None
+    assert "SESSIONS = dict()" in dst.after and "class Sessions:" in dst.after
+    assert readme.deleted
+    doc = gb.plan_to_json(result)
+    assert {c["op"] for c in doc["changeset"]["changes"]} == {"create", "delete"}
+
+
+def test_malformed_json_becomes_one_problem_and_a_json_repair_prompt():
+    answer = '{"changes": [{"op": "replace", "path": "pkg/store.py", "find": "a" "replace": "b"}]}'
+    result, _ = plan(answer)
+    assert result["format"] == "json" and len(result["problems"]) == 1
+    assert "not valid JSON" in result["problems"][0]["error"]
+    repair = gb.build_repair_prompt(repo_name="demo", task="t", plan=result)
+    assert cs.SCHEMA_ID in repair and "<<<<<<< SEARCH" not in repair
+
+
+@pytest.mark.parametrize("before,after", [
+    (STORE, STORE.replace("SESSIONS = {}", "SESSIONS = {}\nLOCK = threading.Lock()")
+     .replace("return SESSIONS.get(sid)", "return SESSIONS.get(sid, None)")),
+    ("a\nb\na\nb\nc\n", "a\nb\na\nB\nc\n"),  # repeated context needs widening or a line hint
+    ("x\r\ny\r\nz\r\n", "x\r\nY\r\nz\r\nw\r\n"),
+])
+def test_minimal_changes_replay_to_the_exact_result(before, after):
+    doc = cs.to_document([("f.py", before, after)])
+    assert all(c["op"] == "replace" for c in doc["changes"])
+    _, files = plan(json.dumps(doc), {"f.py": before})
+    assert files["f.py"].after == after
+
+
+def test_text_answers_still_parse_when_they_mention_changes():
+    answer = 'Summary of "changes": see below.\n' + sr("README.md", "Run it.", "Run it now.")
+    result, files = plan(answer)
+    assert result["format"] == "text" and files["README.md"].status == "ok"
+
+
+# One tricky case per language: braces/keywords inside strings, raw strings,
+# lifetimes, regex literals, prototypes, overloads, unindented `end` blocks.
+GO = '''package mux
+
+const tmpl = `func fake() { {{ }`
+
+// ServeHTTP dispatches.
+func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.Method == "{" {
+		r.handle('}')
+	}
+}
+
+func Map[T any](xs []T) []T {
+	return xs
+}
+'''
+JAVA = '''public class Api {
+    public int add(int a) { return a; }
+
+    public int add(int a, int b) {
+        return a + b;
+    }
+}
+'''
+RUST = '''pub struct Store<'a> {
+    name: &'a str,
+}
+
+impl<'a> Store<'a> {
+    pub fn get(&self, k: char) -> Option<&'a str> {
+        let s = r#"fn evil() { "#;
+        if k == '{' { return None; }
+        Some(self.name)
+    }
+}
+'''
+TS = '''const RE = /[{]/g;
+
+@Component({
+  selector: "app",
+})
+export class Api<T> {
+  async get(key: string): Promise<T> {
+    return fetch(`/x/${key}}`);
+  }
+
+  static create(): Api<any> { return new Api(); }
+}
+'''
+CPP = '''namespace ns {
+class Foo : public Bar {
+public:
+    Foo(int x) : x_{x} {}
+    int get() const;
+};
+
+int Foo::get() const {
+    auto s = R"raw(}{)raw";
+    return x_;
+}
+}  // namespace ns
+'''
+RUBY = '''module Shop
+  class Cart
+    def add(item)
+      @items.each do |i|
+        puts "end"
+      end
+    end
+
+    def total = @items.sum
+  end
+end
+'''
+JULIA = '''module Geo
+
+function norm(xs)
+    return xs[end]
+end
+
+end
+'''
+MARKDOWN = '''# Title
+
+## Install
+
+```bash
+# not a heading
+```
+
+## Usage
+
+Use it.
+'''
+
+
+@pytest.mark.parametrize("path,source,symbol,content,line,must,kept", [
+    ("mux.go", GO, "Router.ServeHTTP",
+     "func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {\n\tr.serve(w, req)\n}",
+     None, "\tr.serve(w, req)\n}\n\nfunc Map", ["const tmpl = `func fake() { {{ }`", "// ServeHTTP dispatches."]),
+    ("Api.java", JAVA, "Api.add", "public int add(int a, int b) {\n    return Math.addExact(a, b);\n}",
+     4, "    public int add(int a, int b) {\n        return Math.addExact(a, b);\n    }\n}",
+     ["public int add(int a) { return a; }"]),
+    ("store.rs", RUST, "Store.get", "pub fn get(&self) -> &'a str {\n    self.name\n}",
+     None, "    pub fn get(&self) -> &'a str {\n        self.name\n    }\n}\n", ["pub struct Store<'a> {"]),
+    ("api.ts", TS, "Api.get", "async get(key: string): Promise<T> {\n  return this.cache[key];\n}",
+     None, "  async get(key: string): Promise<T> {\n    return this.cache[key];\n  }\n\n  static create()",
+     ["const RE = /[{]/g;", '@Component({\n  selector: "app",\n})']),
+    ("foo.cpp", CPP, "Foo::get", "int Foo::get() const {\n    return x_ + 1;\n}",
+     None, "int Foo::get() const {\n    return x_ + 1;\n}\n}  // namespace ns", ["    int get() const;"]),
+    ("cart.rb", RUBY, "Cart.add", "def add(item)\n  @items << item\nend",
+     None, "    def add(item)\n      @items << item\n    end\n\n    def total", ["  end\nend\n"]),
+    ("geo.jl", JULIA, "norm", "function norm(xs)\n    return first(xs)\nend",
+     None, "    return first(xs)\nend\n\nend\n", ["module Geo"]),
+    ("README.md", MARKDOWN, "Title > Install", "## Install\n\nRun `make`.",
+     None, "## Install\n\nRun `make`.\n\n## Usage", ["# Title", "Use it."]),
+])
+def test_replace_symbol_across_languages(path, source, symbol, content, line, must, kept):
+    op = {"op": "replace_symbol", "path": path, "symbol": symbol, "content": content}
+    if line:
+        op["line"] = line
+    _, files = plan(changes(op), {path: source})
+    f = files[path]
+    assert f.status == "ok", f.edits
+    assert must in f.after
+    for k in kept:
+        assert k in f.after
+
+
+def test_symbol_doc_comments_attributes_insert_and_unsupported_files():
+    cs_src = ('namespace App {\n    public class Store {\n        /// <summary>Old.</summary>\n'
+              '        [HttpGet("{id}")]\n        public string Get(int id) {\n            return "}";\n'
+              '        }\n    }\n}\n')
+    answer = changes(
+        {"op": "replace_symbol", "path": "Store.cs", "symbol": "Store.Get",
+         "content": "/// <summary>New.</summary>\npublic string Get(int id) => id.ToString();"},
+        {"op": "insert", "path": "Store.cs", "symbol": "Store.Get", "position": "before",
+         "content": "public int Count() => 0;"})
+    _, files = plan(answer, {"Store.cs": cs_src})
+    f = files["Store.cs"]
+    assert f.status == "ok", f.edits
+    assert "Old." not in f.after and '[HttpGet("{id}")]' not in f.after
+    assert "    public class Store {\n        public int Count() => 0;\n\n        /// <summary>New.</summary>\n" \
+           "        public string Get(int id) => id.ToString();\n    }" in f.after
+    assert any("drops decorator(s)/attribute(s)" in w for e in f.edits for w in e["warnings"])
+
+    _, files = plan(changes({"op": "replace_symbol", "path": "cfg.yaml", "symbol": "x", "content": "x: 1"}),
+                    {"cfg.yaml": "x: 0\n"})
+    assert "use replace" in files["cfg.yaml"].edits[0]["error"].lower()
 
 
 # ------------------------------------------------------------ Flask routes
@@ -228,33 +502,33 @@ def repo(tmp_path, app_module):
 
 def test_compile_includes_auto_context_without_duplicating_pinned_files(repo):
     client, sid, _ = repo
-    res = client.post("/gemini/compile", json={
+    res = client.post("/export/compile", json={
         "sessionId": sid, "task": "Add TTLs to SessionStore in @README.md", "useIndex": "false",
         "budget": 20000})
     data = res.get_json()
     assert res.status_code == 200, data
-    prompt = data["geminiPrompt"]
+    prompt = data["prompt"]
     assert prompt.count('path="README.md"') == 1
     assert '<file path="pkg/store.py"' in prompt
     assert "result" not in data["engineerMeta"] and data["engineerMeta"]["selections"]
-    bad = client.post("/gemini/compile", json={"sessionId": sid, "task": "x", "outputMode": "yolo"})
+    bad = client.post("/export/compile", json={"sessionId": sid, "task": "x", "outputMode": "yolo"})
     assert bad.status_code == 400
 
 
 def test_preview_apply_undo_round_trip(repo, app_module):
     client, sid, root = repo
     answer = sr("README.md", "Run it.", "Run it with `python app.py`.") + sr("pkg/new.py", "", "X = 1")
-    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    preview = client.post("/import/preview", json={"sessionId": sid, "answer": answer}).get_json()
     assert preview["canApply"] and not preview["repairPrompt"]
     hashes = {f["path"]: f["baseHash"] for f in preview["files"]}
 
-    assert client.post("/gemini/answer/apply", data="{}", content_type="text/plain").status_code == 415
-    cross = client.post("/gemini/answer/apply", headers={"Origin": "http://evil.test"},
+    assert client.post("/import/apply", data="{}", content_type="text/plain").status_code == 415
+    cross = client.post("/import/apply", headers={"Origin": "http://evil.test"},
                         json={"sessionId": sid, "answer": answer, "paths": list(hashes),
                               "baseHashes": hashes})
     assert cross.status_code == 403
 
-    res = client.post("/gemini/answer/apply", json={
+    res = client.post("/import/apply", json={
         "sessionId": sid, "answer": answer, "paths": list(hashes), "baseHashes": hashes})
     assert res.status_code == 200, res.get_json()
     assert (root / "README.md").read_text().endswith("Run it with `python app.py`.\n")
@@ -262,31 +536,70 @@ def test_preview_apply_undo_round_trip(repo, app_module):
     scanned = app_module.sessions.get(sid)["scanned_files_data"]
     assert "pkg/new.py" in scanned and "python app.py" in scanned["README.md"]["content"]
 
-    stale = client.post("/gemini/answer/apply", json={
+    stale = client.post("/import/apply", json={
         "sessionId": sid, "answer": answer, "paths": ["README.md"], "baseHashes": hashes})
     assert stale.status_code == 409
 
-    undo = client.post("/gemini/answer/undo", json={"sessionId": sid})
+    undo = client.post("/import/undo", json={"sessionId": sid})
     assert undo.status_code == 200, undo.get_json()
     assert (root / "README.md").read_text() == FILES["README.md"]
     assert not (root / "pkg" / "new.py").exists()
 
 
+def test_json_rename_and_delete_apply_together_and_undo(repo):
+    client, sid, root = repo
+    answer = changes({"op": "rename", "path": "pkg/store.py", "to": "pkg/sessions.py"},
+                     {"op": "delete", "path": "README.md"})
+    preview = client.post("/import/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    assert preview["format"] == "json" and preview["changeset"]["schema"] == cs.SCHEMA_ID
+    hashes = {f["path"]: f["baseHash"] for f in preview["files"]}
+    half = client.post("/import/apply", json={"sessionId": sid, "answer": answer,
+                                              "paths": ["pkg/store.py"], "baseHashes": hashes})
+    assert half.status_code == 400 and "rename" in half.get_json()["error"]
+
+    res = client.post("/import/apply", json={"sessionId": sid, "answer": answer, "paths": list(hashes),
+                                             "baseHashes": hashes})
+    assert res.status_code == 200, res.get_json()
+    assert not (root / "pkg" / "store.py").exists() and not (root / "README.md").exists()
+    assert (root / "pkg" / "sessions.py").read_text() == STORE
+    assert {a["path"] for a in res.get_json()["applied"] if a["deleted"]} == {"pkg/store.py", "README.md"}
+
+    undo = client.post("/import/undo", json={"sessionId": sid})
+    assert undo.status_code == 200, undo.get_json()
+    assert (root / "pkg" / "store.py").read_text() == STORE
+    assert (root / "README.md").read_text() == FILES["README.md"]
+    assert not (root / "pkg" / "sessions.py").exists()
+
+
+def test_legacy_routes_and_schema_endpoint(repo):
+    client, sid, _ = repo
+    legacy = client.post("/gemini/compile", json={"sessionId": sid, "task": "x", "useIndex": "false",
+                                                  "autoExpand": "false"}).get_json()
+    assert legacy["geminiPrompt"] == legacy["prompt"] and legacy["responseFormat"] == "json"
+    assert cs.SCHEMA_ID in legacy["prompt"]
+    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": sr(
+        "README.md", "Run it.", "Run it now.")})
+    assert preview.status_code == 200
+    schema = client.get("/changes/schema").get_json()
+    assert schema["jsonSchema"]["properties"]["changes"]["items"]["properties"]["op"]["enum"] == list(cs.OPS)
+    assert schema["modes"]["json_changes"]["format"] == "json"
+
+
 def test_undo_refuses_when_file_changed_after_apply(repo):
     client, sid, root = repo
     answer = sr("README.md", "Run it.", "Run it now.")
-    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": answer}).get_json()
-    client.post("/gemini/answer/apply", json={"sessionId": sid, "answer": answer, "paths": ["README.md"],
+    preview = client.post("/import/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    client.post("/import/apply", json={"sessionId": sid, "answer": answer, "paths": ["README.md"],
                                               "baseHashes": {"README.md": preview["files"][0]["baseHash"]}})
     (root / "README.md").write_text("hand edited\n")
-    assert client.post("/gemini/answer/undo", json={"sessionId": sid}).status_code == 409
+    assert client.post("/import/undo", json={"sessionId": sid}).status_code == 409
     assert (root / "README.md").read_text() == "hand edited\n"
 
 
 def test_apply_reports_incomplete_rollback(repo, app_module, monkeypatch):
     client, sid, root = repo
     answer = sr("README.md", "Run it.", "Run it now.") + sr("pkg/new.py", "", "X = 1")
-    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    preview = client.post("/import/preview", json={"sessionId": sid, "answer": answer}).get_json()
     hashes = {f["path"]: f["baseHash"] for f in preview["files"]}
     original_write = app_module._atomic_write
     calls = []
@@ -298,7 +611,7 @@ def test_apply_reports_incomplete_rollback(repo, app_module, monkeypatch):
         original_write(target, text)
 
     monkeypatch.setattr(app_module, "_atomic_write", failing_write)
-    res = client.post("/gemini/answer/apply", json={
+    res = client.post("/import/apply", json={
         "sessionId": sid, "answer": answer, "paths": ["README.md", "pkg/new.py"],
         "baseHashes": hashes,
     })
@@ -311,9 +624,9 @@ def test_apply_reports_incomplete_rollback(repo, app_module, monkeypatch):
 def test_undo_failure_restores_applied_state_and_can_be_retried(repo, app_module, monkeypatch):
     client, sid, root = repo
     answer = sr("README.md", "Run it.", "Run it now.") + sr("pkg/new.py", "", "X = 1")
-    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    preview = client.post("/import/preview", json={"sessionId": sid, "answer": answer}).get_json()
     hashes = {f["path"]: f["baseHash"] for f in preview["files"]}
-    applied = client.post("/gemini/answer/apply", json={
+    applied = client.post("/import/apply", json={
         "sessionId": sid, "answer": answer, "paths": ["pkg/new.py", "README.md"], "baseHashes": hashes,
     })
     assert applied.status_code == 200
@@ -327,11 +640,11 @@ def test_undo_failure_restores_applied_state_and_can_be_retried(repo, app_module
         original_write(target, text)
 
     monkeypatch.setattr(app_module, "_atomic_write", fail_once)
-    failed = client.post("/gemini/answer/undo", json={"sessionId": sid})
+    failed = client.post("/import/undo", json={"sessionId": sid})
     assert failed.status_code == 500
     assert (root / "pkg" / "new.py").read_text() == "X = 1\n"
     assert (root / "README.md").read_text().endswith("Run it now.\n")
-    assert client.post("/gemini/answer/undo", json={"sessionId": sid}).status_code == 200
+    assert client.post("/import/undo", json={"sessionId": sid}).status_code == 200
     assert not (root / "pkg" / "new.py").exists()
     assert (root / "README.md").read_text() == FILES["README.md"]
 
@@ -339,9 +652,9 @@ def test_undo_failure_restores_applied_state_and_can_be_retried(repo, app_module
 def test_undo_reports_incomplete_restoration(repo, app_module, monkeypatch):
     client, sid, root = repo
     answer = sr("README.md", "Run it.", "Run it now.") + sr("pkg/new.py", "", "X = 1")
-    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    preview = client.post("/import/preview", json={"sessionId": sid, "answer": answer}).get_json()
     hashes = {f["path"]: f["baseHash"] for f in preview["files"]}
-    applied = client.post("/gemini/answer/apply", json={
+    applied = client.post("/import/apply", json={
         "sessionId": sid, "answer": answer, "paths": ["pkg/new.py", "README.md"], "baseHashes": hashes,
     })
     assert applied.status_code == 200
@@ -350,7 +663,7 @@ def test_undo_reports_incomplete_restoration(repo, app_module, monkeypatch):
         raise OSError("disk failure")
 
     monkeypatch.setattr(app_module, "_atomic_write", fail_write)
-    failed = client.post("/gemini/answer/undo", json={"sessionId": sid})
+    failed = client.post("/import/undo", json={"sessionId": sid})
     assert failed.status_code == 500
     assert failed.get_json()["rollbackFailed"] == ["pkg/new.py"]
     assert "rescan" in failed.get_json()["error"].lower()
@@ -383,7 +696,7 @@ def test_symlinked_directory_cannot_escape_the_repo(repo, tmp_path_factory):
     outside = tmp_path_factory.mktemp("outside")
     (root / "link").symlink_to(outside, target_is_directory=True)
     answer = sr("link/pwned.py", "", "X = 1")
-    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    preview = client.post("/import/preview", json={"sessionId": sid, "answer": answer}).get_json()
     assert preview["files"][0]["status"] == "error"
     assert "outside the repository" in preview["files"][0]["error"]
     assert not (outside / "pwned.py").exists()
@@ -396,6 +709,6 @@ def test_git_and_tooling_dirs_are_protected_regardless_of_case_or_symlinks(repo,
     (root / ".git" / "config").write_text("[core]\n")
     (root / "docs").symlink_to(root / ".git", target_is_directory=True)
     answer = sr(path, "[core]", "[core]\n\tfsmonitor = touch /tmp/pwned")
-    preview = client.post("/gemini/answer/preview", json={"sessionId": sid, "answer": answer}).get_json()
+    preview = client.post("/import/preview", json={"sessionId": sid, "answer": answer}).get_json()
     assert not any(f["status"] == "ok" for f in preview["files"]), preview
     assert (root / ".git" / "config").read_text() == "[core]\n"

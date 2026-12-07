@@ -630,8 +630,11 @@ _INTENT_INSTRUCTIONS = {
 # -------------------------------------------------------------------- engineer
 class ContextEngineer:
     def __init__(self, index, registry=None, coll=None, codebase_id=None, repo_path=None,
-                 repo_name=""):
+                 repo_name="", scout=None):
         self.index = index
+        # Optional scout_bridge.SessionScout: agentic search ranges as a retrieval signal.
+        self.scout = scout
+        self._scout_result = None
         self.registry = registry
         self.coll = coll
         self.codebase_id = codebase_id
@@ -642,7 +645,7 @@ class ContextEngineer:
 
     # ----------------------------------------------------------------- run
     def run(self, task, budget_tokens=24000, intent="auto", use_llm=True, use_index=True,
-            pinned=None):
+            pinned=None, use_scout=True):
         """Generator yielding trace events, then {"type": "result", "result": {...}}."""
         task = (task or "").strip()
         budget = max(1000, int(budget_tokens or 24000))
@@ -669,7 +672,10 @@ class ContextEngineer:
             "paths": plan.paths[:8], "sub_queries": plan.sub_queries[:3],
             "planner": "llm+heuristic" if use_llm else "heuristic"}}
 
-        # 2. Retrieve
+        # 2. Retrieve (scout first: it is slow, so it reports progress while it runs)
+        self._scout_result = None
+        if self.scout is not None and use_scout and task:
+            yield from self._run_scout(task, plan)
         unit_scores, file_signals = self._retrieve(task, plan, use_index)
         file_scores = self._file_scores(unit_scores, file_signals, plan.intent)
         self._file_score_cache = file_scores
@@ -677,7 +683,8 @@ class ContextEngineer:
             "scored_files": len(file_scores),
             "top": [{"path": p, "score": round(s, 3)} for p, s in
                     sorted(file_scores.items(), key=lambda kv: -kv[1])[:8]],
-            "semantic": file_signals.get("__semantic_used__", False)}}
+            "semantic": file_signals.get("__semantic_used__", False),
+            "scout": file_signals.get("__scout_used__", False)}}
 
         # 3. Expand
         cands = self._seed_candidates(file_scores, unit_scores, file_signals, budget, plan)
@@ -810,10 +817,57 @@ class ContextEngineer:
         return next(iter(hits)) if len(hits) == 1 else None
 
     # ------------------------------------------------------------ retrieve
+    def _run_scout(self, task, plan):
+        from .scout_bridge import build_brief, call_with_heartbeat
+
+        brief = build_brief(task, "", plan.sub_queries[1:])
+        yield {"type": "step", "stage": "scout", "detail": {"status": "searching"}}
+        for kind, value in call_with_heartbeat(lambda: self.scout.explore(brief)):
+            if kind == "tick":
+                yield {"type": "step", "stage": "scout", "detail": {"status": "waiting", "seconds": value}}
+            elif kind == "error":
+                logger.warning(f"Scout unavailable for context engineering: {value}")
+                yield {"type": "step", "stage": "scout", "detail": {"status": "failed",
+                                                                   "error": str(value)[:300]}}
+            else:
+                self._scout_result = value
+                yield {"type": "step", "stage": "scout", "detail": {
+                    "status": "done", "ranges": [f"{h.path}:{h.start}-{h.end}" for h in value.hits][:12],
+                    "verified": sum(1 for h in value.hits if h.verified),
+                    "budget_exhausted": value.budget_exhausted,
+                    "seconds": round(value.wall_ms / 1000, 1)}}
+
+    def _scout_signals(self, unit_scores, file_signals):
+        """Each range boosts the units it overlaps (most overlap first), ranked by
+        scout's order; unverified backfill counts for less."""
+        idx = self.index
+        for rank, h in enumerate(self._scout_result.hits if self._scout_result else []):
+            info = idx.files.get(h.path)
+            if info is None:
+                continue
+            boost = (1.5 if h.verified else 0.9) / (1 + rank * 0.3)
+            why = f"scout #{rank + 1}: {h.why[:90]}" if h.why else f"scout #{rank + 1}"
+            overlaps = sorted(((min(u.end, h.end) - max(u.start, h.start) + 1, u) for u in info.units
+                               if u.start <= h.end and h.start <= u.end and not u.nested),
+                              key=lambda x: -x[0])
+            if not overlaps:
+                file_signals[h.path]["score"] += boost
+                file_signals[h.path]["reasons"].append(why)
+                continue
+            for k, (_, u) in enumerate(overlaps[:3]):
+                entry = unit_scores[(h.path, u.name)]
+                entry["score"] += boost * (1.0 if k == 0 else 0.5)
+                if why not in entry["reasons"]:
+                    entry["reasons"].append(why)
+        if self._scout_result is not None:
+            file_signals["__scout_used__"] = True
+
     def _retrieve(self, task, plan, use_index):
         idx = self.index
         unit_scores = defaultdict(lambda: {"score": 0.0, "reasons": []})
         file_signals = defaultdict(lambda: {"score": 0.0, "reasons": []})
+        # Scout first, so its reasons lead each unit's receipt.
+        self._scout_signals(unit_scores, file_signals)
 
         # Lexical BM25 over identifier-aware tokens (normalized to 0..1).
         q_tokens = plan.keywords + [t for s in plan.symbols for t in tokenize(s)]
